@@ -1,0 +1,45 @@
+// An echo server for `wstest -m fuzzingclient`, which tests the server side. It listens on every address, port 9002.
+from "std/str/string" import String
+from "std" import println
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, listenTcp
+from "github.com/hasirciogluhq/xl-http" import ServerConnection
+from "github.com/hasirciogluhq/xl-ws" import serverOptions, acceptUpgrade, settings
+from "common" import FiberStream, echo, offered
+
+fn serve(tcp: *TcpStream) {
+    local stream = FiberStream(tcp)
+    local http = ServerConnection(stream)
+    local got = http.readRequest()
+    if got.isErr() { return }
+    local maybe = got.unwrap()
+    if maybe.isNone() { return }
+    local request = maybe.unwrap()
+    local options = serverOptions()
+    options.compression = offered()
+    local opened = acceptUpgrade(&http, &request, &options, |h| true)
+    if opened.isErr() { return }
+    local session = opened.unwrap()
+    local socket = session.socket(settings())
+    echo(&socket)
+}
+
+@entry fn main() -> i32 {
+    local ctx = FiberContext()
+    local listener = listenTcp(&ctx, String("0.0.0.0"), 9002).unwrap()
+    println("listening on 9002")
+    ctx.spawn(|| {
+        while true {
+            local next = listener.accept()
+            if next.isErr() { return }
+            local tcp = new TcpStream(&ctx, -1)     // on the heap: the fiber outlives this loop round
+            *tcp = next.unwrap()
+            ctx.spawn(move || {
+                defer delete tcp
+                serve(tcp)
+            })
+        }
+    })
+    ctx.run()
+    return 0
+}

@@ -1,3 +1,4 @@
 .xlang/
 xlang.local.toml
 xlang.lock
+test/autobahn/reports/

@@ -1,0 +1,61 @@
+// An echo client for `wstest -m fuzzingserver` on 127.0.0.1:9001, which tests the client side: it runs every case and
+// then asks for the report.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std" import println, toI64
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp
+from "github.com/hasirciogluhq/xl-http" import ClientConnection, Url
+from "github.com/hasirciogluhq/xl-ws" import clientOptions, connectUpgrade, settings, Message
+from "common" import FiberStream, echo, offered
+
+define SERVER = "http://127.0.0.1:9001"
+
+/// Connects to `path`; with `first` the one text message is read into it, else every message is echoed.
+fn session(ctx: *FiberContext, path: String, first: *String, one: bool) -> bool {
+    local tcp = connectTcp(ctx, String("127.0.0.1"), 9001)
+    if tcp.isErr() { return false }
+    local connection = tcp.unwrap()
+    local stream = FiberStream(&connection)
+    local http = ClientConnection(stream)
+    local text = format("{}{}", SERVER, &path)
+    local url = Url.parse(text.asStr()).unwrap()
+    local options = clientOptions()
+    options.compression = offered()
+    local opened = connectUpgrade(&http, &url, &options)
+    if opened.isErr() { return false }
+    local made = opened.unwrap()
+    local socket = made.socket(settings())
+    if one {
+        switch socket.receive().unwrap() {
+            case Message.Text(t) { first.append(&t) }
+            default { return false }
+        }
+    }
+    echo(&socket)
+    return true
+}
+
+fn runAll(ctx: *FiberContext) {
+    local count = String()
+    if !session(ctx, String("/getCaseCount"), &count, true) {
+        println("no case count")
+        return
+    }
+    local cases: i64 = 0
+    if !toI64(&count, &cases) { return }
+    println("{} cases", cases)
+    local unused = String()
+    for i in 1..cases + 1 {
+        session(ctx, format("/runCase?case={}&agent=xl-ws", i), &unused, false)
+    }
+    session(ctx, String("/updateReports?agent=xl-ws"), &unused, false)
+    println("reports written")
+}
+
+@entry fn main() -> i32 {
+    local ctx = FiberContext()
+    ctx.spawn(|| { runAll(&ctx) })
+    ctx.run()
+    return 0
+}

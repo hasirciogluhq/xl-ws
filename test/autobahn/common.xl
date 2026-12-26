@@ -1,0 +1,38 @@
+// What both adapters share: the fiber socket as a `ByteStream`, the echo loop and the settings of the suite.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream
+from "github.com/hasirciogluhq/xl-ws" import ByteStream, WebSocket, Message, Compression, compression
+
+/// Borrows the connection, which must outlive it.
+export class FiberStream {
+    tcp: *TcpStream
+
+    fn init(self, tcp: *TcpStream) { self.tcp = tcp }
+}
+
+impl ByteStream for FiberStream {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> { return self.tcp.read(into, max) }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        local copy = String(data)       // xl-fiber takes an owned or lent String, not a view
+        return self.tcp.write(&copy)
+    }
+}
+
+/// Echoes every data message until the connection ends.
+export fn echo(socket: *WebSocket) {
+    while true {
+        local got = socket.receive()
+        if got.isErr() { return }
+        switch got.unwrap() {
+            case Message.Text(text) { if socket.sendText(&text).isErr() { return } }
+            case Message.Binary(data) { if socket.sendBinary(&data).isErr() { return } }
+            case Message.Close(_) { return }
+            case Message.Ping, Message.Pong { }
+        }
+    }
+}
+
+export fn offered() -> Option<Compression> { return Option.Some(compression()) }

@@ -1,0 +1,172 @@
+// Speed of the hot paths, each against the plain way it replaces. Build with -O3:
+//     xl run -O3 bench/bench.xl
+// Every line shows the fastest and the slowest of seven rounds, so that the noise of the machine can be seen.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/collections/result" import Result
+from "std" import println
+from "std/sys" import sysClockNanos
+from "std/encoding/utf8" import utf8Valid
+from "std/random/entropy" import randomBytes
+from "github.com/hasirciogluhq/xl-http" import ByteStream
+from "../src/frame" import applyMask, parseHead, writeHead, Parsed, OP_BINARY
+from "../src/utf8" import Utf8Check
+from "../src/reader" import Inbound
+from "../src/writer" import Outbound
+
+define ROUNDS = 7
+define SIZE = 65536
+
+global sink: u64 = 0        // keeps results alive
+
+/// Takes every byte and counts them; gives its input again from the start when it is read to the end.
+class Sink {
+    input: String
+    at: usize
+
+    fn init(self) {
+        self.input = String()
+        self.at = 0
+    }
+}
+
+impl ByteStream for Sink {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        if self.at == self.input.length() { self.at = 0 }
+        local n = self.input.length() - self.at
+        if n > max { n = max }
+        into.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        sink += data.len as u64
+        return Result.Ok(data.len)
+    }
+}
+
+/// Runs `work` seven times; `units` is what one run does, in bytes or in frames.
+fn measure<F: fn()>(name: str, units: u64, inBytes: bool, work: F) {
+    local best: i64 = 0x7fffffffffffffff
+    local worst: i64 = 0
+    for round in 0..ROUNDS {
+        local start = sysClockNanos()
+        work()
+        local spent = sysClockNanos() - start
+        if spent < best { best = spent }
+        if spent > worst { worst = spent }
+    }
+    if inBytes {
+        // Bytes per nanosecond are gigabytes per second.
+        println("{:>34}  {:.2} to {:.2} GB/s", name, units as f64 / worst as f64, units as f64 / best as f64)
+    } else {
+        println("{:>34}  {:.1} to {:.1} ns/frame", name, best as f64 / units as f64, worst as f64 / units as f64)
+    }
+}
+
+fn maskByBytes(data: *u8, n: usize, mask: u32) {
+    for i in 0..n { data[i] ^= ((mask >> (((i & 3) * 8) as u32)) & 0xff) as u8 }
+}
+
+fn masking() {
+    local data = String(SIZE as usize, b'a')
+    local total = 2000 * SIZE as u64
+    measure("mask, by machine words", total, true, || {
+        for i in 0..2000 { applyMask(data.ptr, SIZE, 0x5ec2e7a1, i as u64) }
+    })
+    measure("mask, byte by byte", total, true, || {
+        for i in 0..2000 { maskByBytes(data.ptr, SIZE, 0x5ec2e7a1) }
+    })
+    sink += data.ptr[7] as u64
+}
+
+fn checking(name: str, piece: str) {
+    local text = String()
+    while text.length() + piece.len <= SIZE { text.append(piece) }
+    local total = 500 * text.length() as u64
+    measure(format("{}, this package", name).asStr(), total, true, || {
+        for i in 0..500 {
+            local check = Utf8Check { }
+            if check.feed(text.ptr, text.length()) { sink += 1 }
+        }
+    })
+    measure(format("{}, std/encoding/utf8", name).asStr(), total, true, || {
+        for i in 0..500 {
+            if utf8Valid(text.ptr, text.length()) { sink += 1 }
+        }
+    })
+}
+
+fn parsing() {
+    local head = String()
+    writeHead(&head, OP_BINARY, true, false, 1000, true, 0x01020304)
+    measure("parse a header", 2000000, false, || {
+        for i in 0..2000000 {
+            switch parseHead(head.asStr()) {
+                case Parsed.Head(h) { sink += h.length + i as u64 }
+                case Parsed.Need, Parsed.Bad { panic("bench: bad header") }
+            }
+        }
+    })
+}
+
+fn writing() {
+    local stream = Sink()
+    local payload = String(100 as usize, b'p')
+    local server = Outbound(stream, false)
+    measure("write 100 bytes, server", 1000000, false, || {
+        for i in 0..1000000 { server.frame(OP_BINARY, true, false, payload.asStr()) }
+    })
+    local client = Outbound(stream, true)
+    measure("write 100 bytes, client (masked)", 1000000, false, || {
+        for i in 0..1000000 { client.frame(OP_BINARY, true, false, payload.asStr()) }
+    })
+    // What a key from the system for every frame would add; the writer takes 64 at once.
+    measure("one system call for one key", 200000, false, || {
+        local key: [u8; 4] = [0; 4]
+        for i in 0..200000 {
+            randomBytes(&key[0], 4)
+            sink += key[0] as u64
+        }
+    })
+    measure("keys taken 64 at once", 200000, false, || {
+        local pool: [u8; 256] = [0; 256]
+        for i in 0..200000 / 64 {
+            randomBytes(&pool[0], 256)
+            sink += pool[0] as u64
+        }
+    })
+}
+
+fn reading(name: str, length: usize, frames: usize) {
+    local stream = Sink()
+    local payload = String(length, b'r')
+    writeHead(&stream.input, OP_BINARY, true, false, length as u64, true, 0x01020304)
+    stream.input.append(&payload)
+    local reader = Inbound(stream)
+    local out = String()
+    measure(name, frames as u64, false, || {
+        for i in 0..frames {
+            local head = reader.head().unwrap()
+            out.clear()
+            local done: usize = 0
+            while done < length {
+                done += reader.payload(&out, length - done, head.masked, head.mask, done as u64).unwrap()
+            }
+            sink += done as u64
+        }
+    })
+}
+
+@entry fn main() -> i32 {
+    masking()
+    checking("UTF-8 ASCII", "The quick brown fox jumps over the lazy dog. ")
+    checking("UTF-8 mixed", "Zwölf große Boxkämpfer jagen Eva; ağaç, şeker, € 5. ")
+    checking("UTF-8 three-byte", "漢字かな交じり文")
+    parsing()
+    writing()
+    reading("read and unmask 100 bytes", 100, 1000000)
+    reading("read and unmask 64 KiB", SIZE, 3000)
+    return sink == 0 ? 1 : 0
+}

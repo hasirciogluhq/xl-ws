@@ -808,6 +808,20 @@ fn failsWith(wire: *String, code: u16) -> bool {
     assert!(fake.output.equals("\x8a\x00") && socket.isClosed())
 }
 
+@test fn theLimitsHoldAfterOurClose() {
+    local limits = settings()
+    limits.maxMessage = 10
+    local wire = String()
+    add(&wire, OP_TEXT, true, "more than ten bytes")
+    local fake = FakeStream(wire.asStr())
+    local socket = WebSocket(fake, Role.Server, limits, Option.None)
+    local reason = String()
+    assert!(socket.close(1000, &reason).isOk())
+    assert!(shown(&socket).startsWith("error:") && socket.isClosed())
+    // Our close is the only frame that was sent.
+    assert!(fake.output.equals("\x88\x02\x03\xe8"))
+}
+
 @test fn badClosesFailTheConnection() {
     local short = String()
     add(&short, OP_CLOSE, true, "\x03")

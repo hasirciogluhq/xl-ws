@@ -1,0 +1,7 @@
+{
+    "outdir": "/reports",
+    "servers": [{ "agent": "xl-ws", "url": "ws://host.docker.internal:9002" }],
+    "cases": ["*"],
+    "exclude-cases": [],
+    "exclude-agent-cases": {}
+}

@@ -1,0 +1,8 @@
+[package]
+name = "xl-ws-autobahn"
+description = "Echo adapters of xl-ws for the Autobahn test suite"
+root = "."
+
+[dependencies]
+"github.com/hasirciogluhq/xl-http" = { rev = "3a5a7b71de5ac33c721946641cc85ae894fd95cc" }
+"github.com/hasirciogluhq/xl-fiber" = "v0.4.0"
