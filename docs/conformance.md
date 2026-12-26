@@ -57,4 +57,4 @@ It is not part of CI.
 | Client | 1 to 11 (301 cases) | 298 OK, 3 informational (7.1.6, 7.13.1, 7.13.2) |
 | Client | 12 and 13, compression (216 cases) | 216 OK |
 
-The server runs used xl-http 0.4.0, the client runs 0.4.1, which changes HTTP/3 only.
+All runs used xl-http 0.5.0 and adapters on xl-fiber 0.7.0.
