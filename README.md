@@ -10,7 +10,7 @@ WebSocket (RFC 6455) for [xlang](https://github.com/hasirciogluhq/xlang), client
 
 ```toml
 [dependencies]
-"github.com/hasirciogluhq/xl-ws" = "v0.2.0"
+"github.com/hasirciogluhq/xl-ws" = "v0.3.0"
 ```
 
 ## Server
@@ -67,11 +67,16 @@ WebSocket(stream, role, limits, deflate)
   sendText(text), sendBinary(data), sendPart(kind, part, last)
   ping(payload), pong(payload), close(code, reason)
   isOpen(), isClosed(), peerClose(), framesReceived()
+  receiving()                                           a data message has started and not ended
 describe(error), closeCodeFor(error)
 ```
 
 For another HTTP version the handshake rules are public and take plain values: `hello`, `acceptHello`, `offer`,
 `answer`, `checkAnswer`, `sameOrigin`, `newKey`, `acceptKey`.
+
+Over HTTP/2 or HTTP/3, a server reads an Extended CONNECT with `helloOfConnect(request)`, passes it to `acceptHello`,
+answers with a 2xx and runs `WebSocket(tunnel, Role.Server, limits, welcome.agreed.deflate)` on the `h2Tunnel` or
+`h3Tunnel` of xl-http. [xl-web](https://github.com/hasirciogluhq/xl-web) does this for HTTP/2.
 
 ## Limits and errors
 

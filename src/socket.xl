@@ -152,6 +152,11 @@ export class WebSocket {
     /// close the stream; a client should first wait for the server to do so (section 7.1.1).
     fn isClosed(self) -> bool { return self.state == State.Closed || self.state == State.Failed }
 
+    /// Whether a data message of the peer has started and not ended: its first frame came, and `receive` has not given
+    /// it or `read` has not given 0 yet. A caller with a time limit for a message measures while this holds, also from
+    /// inside its stream's `read`. False once the connection is closed or failed.
+    fn receiving(self) -> bool { return self.active }
+
     /// How many frames the peer sent, of any kind: a heartbeat that sees no new one has a silent peer.
     fn framesReceived(self) -> u64 { return self.frames }
 
@@ -881,6 +886,44 @@ fn failsWith(wire: *String, code: u16) -> bool {
         }
     }
     assert!(pings == 1)
+}
+
+@test fn aMessageIsUnderWayFromItsFirstFrameToItsEnd() {
+    local fake = FakeStream("")
+    fake.failWith = -110
+    local socket = server(&fake)
+    assert!(!socket.receiving())
+    local ping = peerFrame(Role.Server, OP_PING, true, false, "")
+    fake.feed(&ping)
+    assert!(socket.receive().isOk() && !socket.receiving())
+    local first = peerFrame(Role.Server, OP_TEXT, false, false, "ab")
+    fake.feed(&first)
+    assert!(socket.receive().isErr() && socket.receiving())
+    fake.feed(&ping)
+    assert!(socket.receive().isOk() && socket.receiving())
+    local last = peerFrame(Role.Server, OP_CONTINUATION, true, false, "c")
+    fake.feed(&last)
+    assert!(shown(&socket).equals("text:abc") && !socket.receiving())
+    local whole = peerFrame(Role.Server, OP_TEXT, true, false, "xy")
+    fake.feed(&whole)
+    assert!(socket.nextMessage().isOk() && socket.receiving())
+    local out = String()
+    assert!(socket.read(&out, 10).unwrap() == 2 && socket.receiving())
+    assert!(socket.read(&out, 10).unwrap() == 0 && !socket.receiving())
+}
+
+@test fn noMessageIsUnderWayAfterACloseOrAFailure() {
+    local closed = String()
+    add(&closed, OP_TEXT, false, "a")
+    add(&closed, OP_CLOSE, true, "")
+    local fake = FakeStream(closed.asStr())
+    local socket = server(&fake)
+    assert!(socket.receive().isOk() && !socket.receiving())
+    local broken = String()
+    add(&broken, OP_TEXT, false, "a")
+    local cut = FakeStream(broken.asStr())
+    local second = server(&cut)
+    assert!(second.receive().isErr() && second.isClosed() && !second.receiving())
 }
 
 @test fn aLargeMessageIsReadInPieces() {

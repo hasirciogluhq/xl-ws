@@ -42,7 +42,8 @@ Status of each part of the RFCs, with the test under `src/` that proves it. "par
 | Subject | Status | Test |
 |---|---|---|
 | Handshake rules without key and accept | done | `handshake.xl: anExtendedConnectNeedsNoKey`, `anExtendedConnectAnswerIsAnyTwoHundred` |
-| Wiring to HTTP/2 and HTTP/3 | not done and not tested against a real xl-http connection: xl-http has the streams, xl-ws has no helper yet | none |
+| Server: an Extended CONNECT request of xl-http read into the rules | done | `http.xl: anExtendedConnectIsReadAndAnswered`, `aRequestWithoutTheWebSocketProtocolIsNoWebSocket` |
+| Server and client over a real HTTP/2 or HTTP/3 connection | partial: the caller wires the tunnel; xl-ws tests none (xl-web tests HTTP/2), and there is no client helper | none here |
 
 ## Autobahn test suite
 

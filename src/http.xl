@@ -75,6 +75,20 @@ export fn helloOf(request: *http.Request) -> Hello {
     return out
 }
 
+/// The WebSocket fields of an Extended CONNECT of HTTP/2 or HTTP/3 (RFC 8441, RFC 9220). `:protocol` marks such a
+/// request, so one that has it is read as a CONNECT, also when a router renamed its method. Without it the request is
+/// refused by `acceptHello`. Answer a taken one with a 2xx, `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions`.
+export fn helloOfConnect(request: *http.Request) -> Hello {
+    local out = helloOf(request)
+    out.carrier = Carrier.Connect
+    if request.protocol.length() > 0 {
+        out.method.clear()
+        out.method.append("CONNECT")
+    }
+    out.upgrade = request.protocol.clone()
+    return out
+}
+
 /// The 101 that answers a request which `acceptHello` took.
 export fn switchingResponse(welcome: *Welcome) -> http.Response {
     local response = http.Response(101)
@@ -197,6 +211,49 @@ fn serve(input: str, written: *String) -> bool {
     assert!(written.contains("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
     assert!(written.contains("\r\nSec-WebSocket-Protocol: chat\r\n") && written.contains("\r\nUpgrade: websocket\r\n"))
     assert!(!written.contains("Sec-WebSocket-Extensions"))
+}
+
+/// An Extended CONNECT as xl-http gives it, with lower-case field names.
+fn extendedConnect(method: http.Method, protocol: str) -> http.Request {
+    local url = http.Url.parse("https://server.example.com/chat").unwrap()
+    local request = http.Request.forUrl(method, &url)
+    request.protocol.append(protocol)
+    request.headers.add("sec-websocket-version", "13")
+    request.headers.add("sec-websocket-protocol", "chat")
+    request.headers.add("sec-websocket-protocol", "superchat")
+    request.headers.add("sec-websocket-extensions", "permessage-deflate")
+    request.headers.add("origin", "https://server.example.com")
+    return request
+}
+
+@test fn anExtendedConnectIsReadAndAnswered() {
+    local options = serverOptions()
+    options.protocols.push(String("superchat"))
+    options.compression = Option.Some(compression())
+    // A router may have made a GET of it.
+    for renamed in [false, true] {
+        local request = extendedConnect(http.Method.Connect, "websocket")
+        if *renamed { request.method = http.Method.Get }
+        local asked = helloOfConnect(&request)
+        assert!(asked.carrier == Carrier.Connect && asked.method.equals("CONNECT"))
+        assert!(asked.host.equals("server.example.com") && asked.protocols.equals("chat, superchat"))
+        local welcome = acceptHello(&asked, &options, sameOrigin).unwrap()
+        assert!(welcome.accept.equals("") && welcome.agreed.protocol.equals("superchat"))
+        assert!(welcome.agreed.deflate.isSome())
+    }
+}
+
+@test fn aRequestWithoutTheWebSocketProtocolIsNoWebSocket() {
+    local options = serverOptions()
+    local none = extendedConnect(http.Method.Get, "")
+    assert!(acceptHello(&helloOfConnect(&none), &options, sameOrigin).isErr())
+    local plain = extendedConnect(http.Method.Connect, "")
+    assert!(acceptHello(&helloOfConnect(&plain), &options, sameOrigin).isErr())
+    local other = extendedConnect(http.Method.Connect, "connect-udp")
+    assert!(acceptHello(&helloOfConnect(&other), &options, sameOrigin).isErr())
+    local foreign = extendedConnect(http.Method.Connect, "websocket")
+    foreign.headers.add("origin", "https://evil.example")
+    assert!(acceptHello(&helloOfConnect(&foreign), &options, sameOrigin).isErr())
 }
 
 @test fn theServerSaysWhyItRefuses() {

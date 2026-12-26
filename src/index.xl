@@ -7,5 +7,5 @@ export { Compression, compression, Deflate } from "extensions"
 export { Role, Kind, Settings, settings, Message, WebSocket } from "socket"
 export { Carrier, Agreement, ServerOptions, serverOptions, ClientOptions, clientOptions, Hello, hello, Welcome, Refusal,
     acceptHello, sameOrigin, Offer, offer, Answer, answer, checkAnswer, newKey, acceptKey } from "handshake"
-export { Opened, acceptUpgrade, connectUpgrade, helloOf, switchingResponse, refusingResponse, upgradeRequest,
+export { Opened, acceptUpgrade, connectUpgrade, helloOf, helloOfConnect,switchingResponse, refusingResponse, upgradeRequest,
     answerOf } from "http"
