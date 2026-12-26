@@ -1,0 +1,102 @@
+// The payload of a close frame (RFC 6455 sections 5.5.1 and 7.4): a status code and a reason.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "error" import WsError, protocolError, misuse
+from "frame" import MAX_CONTROL
+from "utf8" import isUtf8
+
+export define CLOSE_NORMAL = 1000
+export define CLOSE_GOING_AWAY = 1001
+export define CLOSE_PROTOCOL_ERROR = 1002
+export define CLOSE_UNSUPPORTED = 1003
+export define CLOSE_INVALID_DATA = 1007
+export define CLOSE_POLICY = 1008
+export define CLOSE_TOO_BIG = 1009
+export define CLOSE_EXTENSION_NEEDED = 1010
+export define CLOSE_INTERNAL_ERROR = 1011
+
+/// What a close frame says.
+export struct CloseFrame {
+    code: u16
+    reason: String
+}
+
+/// Whether `code` may stand in a close frame: 1004, 1005, 1006, 1015 and the unassigned ranges may not (section 7.4).
+export fn isWireCode(code: u16) -> bool {
+    if code >= 3000 { return code <= 4999 }
+    return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014)
+}
+
+/// Reads a close payload: none when it is empty.
+export fn readClose(payload: *String) -> Result<Option<CloseFrame>, WsError> {
+    local n = payload.length()
+    if n == 0 { return Result.Ok(Option.None) }
+    if n == 1 { return Result.Err(protocolError("close payload of one byte")) }
+    local code = ((payload.ptr[0] as u16) << 8) | (payload.ptr[1] as u16)
+    if !isWireCode(code) { return Result.Err(protocolError("invalid close code")) }
+    local reason = payload.slice(2, n - 2)
+    if !isUtf8(&reason) { return Result.Err(WsError.InvalidUtf8) }
+    return Result.Ok(Option.Some(CloseFrame { code: code, reason: reason }))
+}
+
+/// Appends a close payload. Code 0 sends none, and then there is no reason either.
+export fn writeClose(out: *String, code: u16, reason: *String) -> Result<bool, WsError> {
+    if code == 0 {
+        if reason.length() > 0 { return Result.Err(misuse("a close reason without a code")) }
+        return Result.Ok(true)
+    }
+    if !isWireCode(code) { return Result.Err(misuse("a close code that may not be sent")) }
+    if reason.length() > MAX_CONTROL - 2 { return Result.Err(misuse("a close reason over 123 bytes")) }
+    if !isUtf8(reason) { return Result.Err(WsError.InvalidUtf8) }
+    out.push((code >> 8) as u8)
+    out.push((code & 0xff) as u8)
+    out.append(reason)
+    return Result.Ok(true)
+}
+
+#if test
+fn refusedPayload(payload: str) -> bool {
+    local s = String(payload)
+    return readClose(&s).isErr()
+}
+
+@test fn onlyRegisteredAndPrivateCodesAreOnTheWire() {
+    local good: [u16; 9] = [1000, 1001, 1003, 1007, 1011, 1014, 3000, 4000, 4999]
+    for code in good { assert!(isWireCode(*code)) }
+    local bad: [u16; 11] = [0, 999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000, 65535]
+    for code in bad { assert!(!isWireCode(*code)) }
+}
+
+@test fn aCloseReadsBackAsItWasWritten() {
+    local out = String()
+    local reason = String("bye")
+    assert!(writeClose(&out, 1001, &reason).isOk())
+    assert!(out.equals("\x03\xe9bye"))
+    local got = readClose(&out).unwrap().unwrap()
+    assert!(got.code == 1001 && got.reason.equals("bye"))
+    local empty = String()
+    assert!(readClose(&empty).unwrap().isNone())
+}
+
+@test fn badClosePayloadsAreRefused() {
+    assert!(refusedPayload("\x03"))                 // one byte
+    assert!(refusedPayload("\x03\xed"))             // 1005
+    assert!(refusedPayload("\x03\xee"))             // 1006
+    assert!(refusedPayload("\x03\xe8\xc0\xaf"))     // a reason that is not UTF-8
+}
+
+@test fn whatMayNotBeSentIsRefused() {
+    local out = String()
+    local none = String()
+    local long = String(124 as usize, b'a')
+    local fits = String(123 as usize, b'a')
+    assert!(writeClose(&out, 1005, &none).isErr())
+    assert!(writeClose(&out, 1000, &long).isErr())
+    assert!(writeClose(&out, 0, &fits).isErr())
+    assert!(out.length() == 0)
+    assert!(writeClose(&out, 0, &none).isOk() && out.length() == 0)
+    assert!(writeClose(&out, 1000, &fits).isOk() && out.length() == 125)
+}
+#endif

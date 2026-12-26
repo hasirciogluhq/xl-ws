@@ -1,0 +1,141 @@
+// UTF-8 validation (RFC 3629) of text that arrives in pieces, which std/encoding/utf8 does not offer: a sequence cut by
+// the end of a piece is kept, and a byte that cannot continue it is refused at once.
+from "std/str/string" import String
+from "std/testing/assert" import assert
+
+define HIGH_BITS = 0x8080808080808080
+
+/// Starts empty: `Utf8Check { }`. After a refusal it must be `reset`.
+export struct Utf8Check {
+    /// Continuation bytes still missing from the sequence under way.
+    left: u8
+    /// The range of the next one; only the byte after the lead byte has a narrower range than 80..BF.
+    low: u8
+    high: u8
+}
+
+impl Utf8Check {
+    fn reset(self: *Utf8Check) { self.left = 0 }
+
+    /// True when no sequence is cut off: what was fed so far is whole UTF-8.
+    fn complete(self: *Utf8Check) -> bool { return self.left == 0 }
+
+    /// Takes the next `n` bytes; false as soon as they cannot be part of UTF-8 text.
+    fn feed(self: *Utf8Check, data: *u8, n: usize) -> bool {
+        local i: usize = 0
+        while i < n {
+            local c = data[i]
+            if self.left > 0 {
+                if c < self.low || c > self.high { return false }
+                self.low = 0x80
+                self.high = 0xbf
+                self.left -= 1
+                i++
+                continue
+            }
+            if c < 0x80 {
+                i++
+                // Most text is ASCII: eight bytes at a time while none has its top bit set.
+                if (data as usize + i) % 8 == 0 {
+                    while i + 8 <= n && *((data as usize + i) as *u64) & HIGH_BITS == 0 { i += 8 }
+                }
+                continue
+            }
+            if !self.lead(c) { return false }
+            i++
+        }
+        return true
+    }
+
+    /// Starts a sequence of two to four bytes; false when `c` starts none. The narrower ranges refuse overlong forms,
+    /// surrogates and values above U+10FFFF (RFC 3629 section 4).
+    fn lead(self: *Utf8Check, c: u8) -> bool {
+        self.low = 0x80
+        self.high = 0xbf
+        if c >= 0xc2 && c <= 0xdf {
+            self.left = 1
+        } else if c >= 0xe0 && c <= 0xef {
+            self.left = 2
+            if c == 0xe0 { self.low = 0xa0 }
+            if c == 0xed { self.high = 0x9f }
+        } else if c >= 0xf0 && c <= 0xf4 {
+            self.left = 3
+            if c == 0xf0 { self.low = 0x90 }
+            if c == 0xf4 { self.high = 0x8f }
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
+/// True when all of `data` is UTF-8.
+export fn isUtf8(data: *String) -> bool {
+    local check = Utf8Check { }
+    return check.feed(data.ptr, data.length()) && check.complete()
+}
+
+#if test
+from "std/encoding/utf8" import utf8Valid
+
+fn valid(bytes: str) -> bool {
+    local s = String(bytes)
+    return isUtf8(&s)
+}
+
+/// Feeds `bytes` in two pieces, cut at `cut`.
+fn validCut(bytes: str, cut: usize) -> bool {
+    local s = String(bytes)
+    local check = Utf8Check { }
+    if !check.feed(s.ptr, cut) { return false }
+    local rest = bytes.len - cut
+    if rest > 0 && !check.feed((s.ptr as usize + cut) as *u8, rest) { return false }
+    return check.complete()
+}
+
+@test fn wellFormedTextIsAccepted() {
+    assert!(valid("") && valid("a") && valid("plain ascii text that is longer than eight bytes"))
+    assert!(valid("\xc2\x80 \xdf\xbf \xe0\xa0\x80 \xed\x9f\xbf \xee\x80\x80 \xef\xbf\xbf"))
+    assert!(valid("\xf0\x90\x80\x80 \xf4\x8f\xbf\xbf"))
+}
+
+@test fn illFormedTextIsRefused() {
+    local bad: [str; 12] = [
+        "\x80", "\xc0\xaf", "\xc1\xbf", "\xe0\x80\xaf", "\xe0\x9f\xbf", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf",
+        "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xff", "abcdefgh\xc3", "abcdefghijklmnop\xc3(",
+    ]
+    for text in bad { assert!(!valid(*text)) }
+}
+
+@test fn everyCutOfATextGivesTheSameAnswer() {
+    local good = "k\xc3\xb6\xc5\x9f\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80 and some more ascii"
+    for cut in 0..good.len + 1 { assert!(validCut(good, cut)) }
+    local broken = "ab\xf0\x9f\x98cd"
+    for cut in 0..broken.len + 1 { assert!(!validCut(broken, cut)) }
+}
+
+@test fn aByteThatCannotContinueIsRefusedAtOnce() {
+    local s = String("\xed\xa0")            // a surrogate, known after two bytes
+    local check = Utf8Check { }
+    assert!(check.feed(s.ptr, 1))
+    assert!(!check.feed((s.ptr as usize + 1) as *u8, 1))
+}
+
+@test fn itAgreesWithTheStdlibOnEveryShortSequence() {
+    local edges: [u8; 16] = [0x00, 0x41, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc2, 0xdf, 0xe0, 0xed, 0xef, 0xf0, 0xf4, 0xf5]
+    local s = String(4 as usize, 0 as u8)
+    for a in edges {
+        for b in edges {
+            for c in edges {
+                for d in edges {
+                    s.ptr[0] = *a
+                    s.ptr[1] = *b
+                    s.ptr[2] = *c
+                    s.ptr[3] = *d
+                    assert!(isUtf8(&s) == utf8Valid(&s))
+                }
+            }
+        }
+    }
+}
+#endif

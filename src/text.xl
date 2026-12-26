@@ -1,0 +1,99 @@
+// The byte classes and list rules of HTTP field values (RFC 9110 section 5.6) that the WebSocket fields need. Pure.
+from "std/str/string" import String
+from "std/str/compare" import equalIgnoreCase
+from "std/testing/assert" import assert
+
+/// A `tchar`.
+export fn isTokenByte(c: u8) -> bool {
+    if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') { return true }
+    switch c {
+        case b'!', b'#', b'$', b'%', b'&', b'\'', b'*', b'+', b'-', b'.', b'^', b'_', b'`', b'|', b'~' { return true }
+        default { return false }
+    }
+}
+
+export fn isToken(text: *String) -> bool {
+    for i in 0..text.length() {
+        if !isTokenByte(text.ptr[i]) { return false }
+    }
+    return text.length() > 0
+}
+
+/// Whether `text` may be a field value: no byte that could end the line or the message.
+export fn isFieldValue(text: *String) -> bool {
+    for i in 0..text.length() {
+        local c = text.ptr[i]
+        if (c < 0x20 && c != b'\t') || c == 0x7f { return false }
+    }
+    return true
+}
+
+/// The part of `text` without the blanks around it.
+export fn trimBlank(text: str) -> str {
+    local start: usize = 0
+    local end = text.len
+    while start < end && (text[start] == b' ' || text[start] == b'\t') { start++ }
+    while end > start && (text[end - 1] == b' ' || text[end - 1] == b'\t') { end-- }
+    return text[start..end]
+}
+
+/// Walks the members of a comma-separated list without a copy. Empty members are passed over.
+export struct Members {
+    text: str           // the list, which outlives the walk
+    at: usize
+}
+
+export fn members(list: *String) -> Members { return Members { text: list.asStr(), at: 0 } }
+
+impl Members {
+    /// The next member, empty at the end.
+    fn next(self: *Members) -> str {
+        while self.at < self.text.len {
+            local start = self.at
+            while self.at < self.text.len && self.text[self.at] != b',' { self.at++ }
+            local member = trimBlank(self.text[start..self.at])
+            if self.at < self.text.len { self.at++ }
+            if member.len > 0 { return member }
+        }
+        return ""
+    }
+}
+
+/// Whether the list has the member `token`, compared without case.
+export fn hasMember(list: *String, token: str) -> bool {
+    local walk = members(list)
+    while true {
+        local member = walk.next()
+        if member.len == 0 { return false }
+        if equalIgnoreCase(member, token) { return true }
+    }
+    return false
+}
+
+@test fn tokensHaveNoSeparators() {
+    local good = String("chat.v2+json")
+    assert!(isToken(&good))
+    local bad: [str; 8] = ["", "a b", "a,b", "a;b", "a\"", "a\r\nX: y", "a/b", "é"]
+    for text in bad {
+        local s = String(*text)
+        assert!(!isToken(&s))
+    }
+}
+
+@test fn aFieldValueHasNoControlByte() {
+    local good = String("http://example.com\t x")
+    local bad = String("a\r\nSet-Cookie: x")
+    local nul = String()
+    nul.push(0)
+    assert!(isFieldValue(&good) && !isFieldValue(&bad) && !isFieldValue(&nul))
+}
+
+@test fn membersOfAListAreFoundWithoutCase() {
+    local list = String(" keep-alive ,, Upgrade ,")
+    assert!(hasMember(&list, "upgrade") && hasMember(&list, "KEEP-ALIVE"))
+    assert!(!hasMember(&list, "up") && !hasMember(&list, ""))
+    local walk = members(&list)
+    assert!(walk.next() == "keep-alive" && walk.next() == "Upgrade" && walk.next() == "")
+    local commas = String(100000 as usize, b',')
+    assert!(!hasMember(&commas, "a"))
+}

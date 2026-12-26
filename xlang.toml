@@ -2,3 +2,6 @@
 name = "xl-ws"
 description = "WebSocket (RFC 6455, permessage-deflate) client and server over any byte stream"
 root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-http" = { rev = "3a5a7b71de5ac33c721946641cc85ae894fd95cc" }

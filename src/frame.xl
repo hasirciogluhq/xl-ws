@@ -1,0 +1,241 @@
+// The wire format of a frame (RFC 6455 section 5): the header, read and written, and the masking. Pure: no IO, no state.
+from "std/str/string" import String
+from "std/testing/assert" import assert
+from "error" import WsError, protocolError
+
+export define OP_CONTINUATION = 0
+export define OP_TEXT = 1
+export define OP_BINARY = 2
+export define OP_CLOSE = 8
+export define OP_PING = 9
+export define OP_PONG = 10
+
+/// The longest payload of a control frame (section 5.5).
+export define MAX_CONTROL = 125
+/// The longest header: 2 bytes, 8 of length, 4 of mask.
+export define MAX_HEADER = 14
+
+export struct FrameHead {
+    fin: bool
+    /// The "per-message compressed" bit of RFC 7692; the other reserved bits are refused by `parseHead`.
+    rsv1: bool
+    opcode: u8
+    masked: bool
+    /// The masking key as it stands in memory: its first byte is the low one.
+    mask: u32
+    length: u64
+    /// Bytes of the header itself.
+    size: usize
+}
+
+export enum Parsed {
+    /// The header needs at least this many bytes.
+    Need(usize)
+    Head(FrameHead)
+    Bad(WsError)
+}
+
+export fn isControl(opcode: u8) -> bool { return opcode >= OP_CLOSE }
+
+fn bad(why: str) -> Parsed { return Parsed.Bad(protocolError(why)) }
+
+/// Reads the header at the start of `data`. It checks what needs no knowledge of the connection: reserved bits and opcodes,
+/// the form of control frames and the shortest length encoding (section 5.2).
+export fn parseHead(data: str) -> Parsed {
+    if data.len < 2 { return Parsed.Need(2) }
+    local first = data[0]
+    local second = data[1]
+    local head = FrameHead { }
+    head.fin = first & 0x80 != 0
+    head.rsv1 = first & 0x40 != 0
+    head.opcode = first & 0x0f
+    head.masked = second & 0x80 != 0
+    head.mask = 0
+    if first & 0x30 != 0 { return bad("reserved bit set") }
+    if head.opcode > OP_PONG || (head.opcode > OP_BINARY && head.opcode < OP_CLOSE) { return bad("reserved opcode") }
+    local short: u8 = second & 0x7f
+    if isControl(head.opcode) {
+        if !head.fin { return bad("fragmented control frame") }
+        if head.rsv1 { return bad("compressed control frame") }
+        if short > MAX_CONTROL { return bad("control frame longer than 125 bytes") }
+    }
+    local extra: usize = short == 126 ? 2 : short == 127 ? 8 : 0
+    local size: usize = 2 + extra + (head.masked ? 4 : 0)
+    if data.len < size { return Parsed.Need(size) }
+    local length: u64 = short as u64
+    if extra > 0 {
+        length = 0
+        for i in 0..extra { length = (length << 8) | (data[2 + i] as u64) }
+        if extra == 2 && length < 126 { return bad("length not in its shortest form") }
+        if extra == 8 {
+            if length >> 63 != 0 { return bad("length with its top bit set") }
+            if length <= 0xffff { return bad("length not in its shortest form") }
+        }
+    }
+    head.length = length
+    if head.masked {
+        for i in 0..4 as usize { head.mask |= (data[2 + extra + i] as u32) << ((i * 8) as u32) }
+    }
+    head.size = size
+    return Parsed.Head(head)
+}
+
+/// Appends a header for a payload of `length` bytes. With `masked` the key `mask` follows; the payload is the caller's.
+export fn writeHead(out: *String, opcode: u8, fin: bool, rsv1: bool, length: u64, masked: bool, mask: u32) {
+    local head: [u8; MAX_HEADER] = [0; MAX_HEADER]
+    head[0] = opcode | (fin ? 0x80 as u8 : 0 as u8) | (rsv1 ? 0x40 as u8 : 0 as u8)
+    local flag: u8 = masked ? 0x80 : 0
+    local n: usize = 2
+    if length <= MAX_CONTROL {
+        head[1] = flag | length as u8
+    } else if length <= 0xffff {
+        head[1] = flag | 126
+        head[2] = (length >> 8) as u8
+        head[3] = (length & 0xff) as u8
+        n = 4
+    } else {
+        head[1] = flag | 127
+        for i in 0..8 as usize { head[2 + i] = ((length >> ((56 - i * 8) as u64)) & 0xff) as u8 }
+        n = 10
+    }
+    if masked {
+        for i in 0..4 as usize { head[n + i] = ((mask >> ((i * 8) as u32)) & 0xff) as u8 }
+        n += 4
+    }
+    out.append(head[0..n])
+}
+
+/// XORs `n` bytes at `data` with the key, where `data[0]` is byte number `offset` of the payload. Masking and unmasking are
+/// the same act. It works a machine word at a time once `data` is aligned.
+export fn applyMask(data: *u8, n: usize, mask: u32, offset: u64) {
+    // The key turned so that its low byte belongs to data[0].
+    local turn: u32 = ((offset & 3) * 8) as u32
+    local key: u32 = turn == 0 ? mask : (mask >> turn) | (mask << (32 - turn))
+    local i: usize = 0
+    while i < n && (data as usize + i) % 8 != 0 {
+        data[i] ^= (key & 0xff) as u8
+        key = (key >> 8) | (key << 24)
+        i++
+    }
+    local wide: u64 = (key as u64) | ((key as u64) << 32)
+    local words: *u64 = (data as usize + i) as *u64
+    local count: usize = (n - i) / 8
+    for w in 0..count { words[w] ^= wide }
+    i += count * 8
+    while i < n {
+        data[i] ^= (key & 0xff) as u8
+        key = (key >> 8) | (key << 24)
+        i++
+    }
+}
+
+#if test
+fn headOf(bytes: str) -> FrameHead {
+    switch parseHead(bytes) {
+        case Parsed.Head(head) { return head }
+        case Parsed.Need { panic("the header is not complete") }
+        case Parsed.Bad { panic("the header was refused") }
+    }
+}
+
+fn refusedHead(bytes: str) -> bool {
+    switch parseHead(bytes) {
+        case Parsed.Bad { return true }
+        case Parsed.Head, Parsed.Need { return false }
+    }
+}
+
+fn needed(bytes: str) -> usize {
+    switch parseHead(bytes) {
+        case Parsed.Need(n) { return n }
+        case Parsed.Head, Parsed.Bad { return 0 }
+    }
+}
+
+@test fn theExamplesOfTheRfcParse() {
+    local plain = headOf("\x81\x05Hello")
+    assert!(plain.fin && !plain.masked && plain.opcode == OP_TEXT && plain.length == 5 && plain.size == 2)
+    local masked = headOf("\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")
+    assert!(masked.masked && masked.size == 6 && masked.length == 5)
+    local payload = String("\x7f\x9f\x4d\x51\x58")
+    applyMask(payload.ptr, payload.length(), masked.mask, 0)
+    assert!(payload.equals("Hello"))
+    assert!(headOf("\x8a\x05Hello").opcode == OP_PONG)
+}
+
+@test fn reservedBitsAndOpcodesAreRefused() {
+    assert!(refusedHead("\xa1\x00") && refusedHead("\x91\x00"))     // RSV2, RSV3
+    for op in 3..8 as u8 {
+        local bytes = String()
+        bytes.push(0x80 | op)
+        bytes.push(0)
+        assert!(refusedHead(bytes.asStr()))
+    }
+    for op in 11..16 as u8 {
+        local bytes = String()
+        bytes.push(0x80 | op)
+        bytes.push(0)
+        assert!(refusedHead(bytes.asStr()))
+    }
+}
+
+@test fn badControlFramesAreRefused() {
+    assert!(refusedHead("\x09\x00"))          // a ping without FIN
+    assert!(refusedHead("\x89\x7e"))          // a ping of 126 bytes or more
+    assert!(refusedHead("\x88\x7f"))          // a close of 64 bits of length
+    assert!(refusedHead("\xc9\x00"))          // a ping with the compression bit
+    assert!(headOf("\x89\x7d").length == 125)
+}
+
+@test fn lengthsMustBeInTheirShortestForm() {
+    assert!(refusedHead("\x82\x7e\x00\x7d"))                                  // 125 in 16 bits
+    assert!(refusedHead("\x82\x7f\x00\x00\x00\x00\x00\x00\xff\xff"))          // 65535 in 64 bits
+    assert!(refusedHead("\x82\x7f\x80\x00\x00\x00\x00\x00\x00\x00"))          // the top bit
+    assert!(headOf("\x82\x7e\x00\x7e").length == 126)
+    assert!(headOf("\x82\x7f\x00\x00\x00\x00\x00\x01\x00\x00").length == 65536)
+    assert!(headOf("\x82\x7f\x7f\xff\xff\xff\xff\xff\xff\xff").length == 0x7fffffffffffffff)
+}
+
+@test fn aHeaderCutAtAnyByteAsksForMore() {
+    local full = "\x82\xff\x00\x00\x00\x00\x00\x01\x00\x00\x01\x02\x03\x04"
+    for cut in 0..full.len {
+        local n = needed(full[0..cut])
+        assert!(n > cut && n <= full.len)
+    }
+    assert!(headOf(full).size == full.len)
+}
+
+@test fn aWrittenHeaderReadsBack() {
+    local lengths: [u64; 7] = [0, 1, 125, 126, 65535, 65536, 0x100000000]
+    for length in lengths {
+        for masked in 0..2 {
+            local out = String()
+            writeHead(&out, OP_BINARY, true, false, *length, masked == 1, 0x04030201)
+            local head = headOf(out.asStr())
+            assert!(head.length == *length && head.size == out.length() && head.masked == (masked == 1))
+            assert!(head.mask == (masked == 1 ? 0x04030201 as u32 : 0 as u32))
+        }
+    }
+    local out = String()
+    writeHead(&out, OP_PING, false, true, 3, false, 0)
+    assert!(out.equals("\x49\x03"))
+}
+
+@test fn maskingByWordsEqualsMaskingByBytes() {
+    local key: u32 = 0x8d5a21f7
+    for start in 0..9 as usize {
+        for n in 0..40 as usize {
+            for offset in 0..5 as u64 {
+                local data = String()
+                for i in 0..start + n { data.push((i * 7 + 3) as u8) }
+                local want = data.clone()
+                for i in 0..n {
+                    want.ptr[start + i] ^= ((key >> (((i as u64 + offset) % 4 * 8) as u32)) & 0xff) as u8
+                }
+                if data.length() > 0 { applyMask((data.ptr as usize + start) as *u8, n, key, offset) }
+                assert!(data.equals(&want))
+            }
+        }
+    }
+}
+#endif

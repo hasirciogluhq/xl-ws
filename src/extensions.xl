@@ -1,0 +1,332 @@
+// The `Sec-WebSocket-Extensions` field (RFC 6455 section 9.1) and the negotiation of permessage-deflate (RFC 7692 sections
+// 5 and 7). Pure. The field is read in one pass without backtracking and without a copy of what is not used.
+from "std/str/string" import String
+from "std/str/compare" import equalIgnoreCase
+from "std/str/fmtspec" import fmtAppend
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "error" import WsError, handshakeError
+from "text" import isTokenByte, trimBlank
+
+/// The longest field that is read.
+define MAX_FIELD = 4096
+define NAME = "permessage-deflate"
+/// A `client_max_window_bits` that names no value.
+define ANY_BITS = 255
+
+/// What one side wants of permessage-deflate. `compression()` gives the defaults.
+export struct Compression {
+    /// 1 (fast) to 9 (small), as for std/compress.
+    level: i32
+    /// Shorter messages are sent as they are.
+    minSize: usize
+    /// Ask the peer to keep no window between its messages, which saves up to 32 KiB a connection here.
+    noContextTakeover: bool
+    /// The largest window the peer is asked to use, 9 to 15.
+    windowBits: u8
+}
+
+export fn compression() -> Compression {
+    return Compression { level: 6, minSize: 128, noContextTakeover: false, windowBits: 15 }
+}
+
+/// What the two sides agreed, seen from this one.
+export struct Deflate {
+    /// The peer's messages may refer back into its earlier ones.
+    receiveTakeover: bool
+    /// Messages of this side may be compressed. False for a client whose server did not agree to
+    /// `client_no_context_takeover`: the compressor of std ends every message with a final block, which a peer that keeps
+    /// its window may not expect.
+    send: bool
+    /// The window this side's compressor may use.
+    sendBits: u8
+    level: i32
+    minSize: usize
+}
+
+/// The parameters of one permessage-deflate element.
+struct Params {
+    serverNoTakeover: bool
+    clientNoTakeover: bool
+    serverBits: u8          // 0: absent
+    clientBits: u8          // 0: absent
+    valid: bool             // no unknown, repeated or ill-valued parameter
+}
+
+/// One element of the field: the parameters when it is permessage-deflate.
+enum Element {
+    Deflate(Params)
+    Other
+}
+
+struct Scanner {
+    text: str           // the field, which outlives the scanner
+    at: usize
+}
+
+impl Scanner {
+    fn blanks(self: *Scanner) {
+        while self.at < self.text.len && (self.text[self.at] == b' ' || self.text[self.at] == b'\t') { self.at++ }
+    }
+
+    fn take(self: *Scanner, c: u8) -> bool {
+        self.blanks()
+        if self.at < self.text.len && self.text[self.at] == c {
+            self.at++
+            return true
+        }
+        return false
+    }
+
+    /// The token at the cursor, empty when there is none.
+    fn token(self: *Scanner) -> str {
+        self.blanks()
+        local start = self.at
+        while self.at < self.text.len && isTokenByte(self.text[self.at]) { self.at++ }
+        return self.text[start..self.at]
+    }
+
+    /// A parameter value: a token, or a quoted string whose content is a token (section 9.1). None when it is neither.
+    fn value(self: *Scanner) -> Option<str> {
+        if !self.take(b'"') {
+            local plain = self.token()
+            return plain.len == 0 ? Option.None : Option.Some(plain)
+        }
+        local start = self.at
+        while self.at < self.text.len && isTokenByte(self.text[self.at]) { self.at++ }
+        local inner = self.text[start..self.at]
+        if inner.len == 0 || self.at >= self.text.len || self.text[self.at] != b'"' { return Option.None }
+        self.at++
+        return Option.Some(inner)
+    }
+}
+
+/// 8 to 15 written without sign or leading zero, else 0.
+fn windowBitsOf(text: str) -> u8 {
+    if text.len == 1 && (text[0] == b'8' || text[0] == b'9') { return text[0] - b'0' }
+    if text.len == 2 && text[0] == b'1' && text[1] >= b'0' && text[1] <= b'5' { return 10 + (text[1] - b'0') }
+    return 0
+}
+
+fn readParameter(params: *Params, name: str, value: Option<str>) {
+    switch value {
+        case Option.None {
+            if equalIgnoreCase(name, "server_no_context_takeover") && !params.serverNoTakeover {
+                params.serverNoTakeover = true
+            } else if equalIgnoreCase(name, "client_no_context_takeover") && !params.clientNoTakeover {
+                params.clientNoTakeover = true
+            } else if equalIgnoreCase(name, "client_max_window_bits") && params.clientBits == 0 {
+                params.clientBits = ANY_BITS
+            } else {
+                params.valid = false
+            }
+        }
+        case Option.Some(text) {
+            local bits = windowBitsOf(text)
+            if bits != 0 && equalIgnoreCase(name, "server_max_window_bits") && params.serverBits == 0 {
+                params.serverBits = bits
+            } else if bits != 0 && equalIgnoreCase(name, "client_max_window_bits") && params.clientBits == 0 {
+                params.clientBits = bits
+            } else {
+                params.valid = false
+            }
+        }
+    }
+}
+
+/// The elements of the field, an error when it is not one.
+fn elements(field: *String) -> Result<Vec<Element>, WsError> {
+    if field.length() > MAX_FIELD { return Result.Err(handshakeError("Sec-WebSocket-Extensions is too long")) }
+    local out = Vec<Element>()
+    local scan = Scanner { text: field.asStr(), at: 0 }
+    while true {
+        local name = scan.token()
+        if name.len == 0 {
+            // Empty list elements are allowed (RFC 9110 section 5.6.1).
+            if scan.take(b',') { continue }
+            break
+        }
+        local params = Params { serverNoTakeover: false, clientNoTakeover: false, serverBits: 0, clientBits: 0, valid: true }
+        while scan.take(b';') {
+            local key = scan.token()
+            if key.len == 0 { return Result.Err(handshakeError("Sec-WebSocket-Extensions has an empty parameter")) }
+            local value: Option<str> = Option.None
+            if scan.take(b'=') {
+                value = scan.value()
+                if value.isNone() { return Result.Err(handshakeError("Sec-WebSocket-Extensions has a bad value")) }
+            }
+            readParameter(&params, key, value)
+        }
+        out.push(equalIgnoreCase(name, NAME) ? Element.Deflate(params) : Element.Other)
+        if !scan.take(b',') { break }
+    }
+    scan.blanks()
+    if scan.at != field.length() { return Result.Err(handshakeError("Sec-WebSocket-Extensions is malformed")) }
+    return Result.Ok(out)
+}
+
+fn appendBits(out: *String, name: str, bits: u8) {
+    fmtAppend(out, "; {}={}", name, bits as u32)
+}
+
+/// What the server answers to the offers of a client.
+export struct Accepted {
+    /// The field of the response; empty when no extension is agreed.
+    field: String
+    deflate: Option<Deflate>
+}
+
+/// The server side: takes the first offer of permessage-deflate that it can serve. Without `wanted` nothing is agreed.
+export fn acceptExtensions(offered: *String, wanted: Option<Compression>) -> Result<Accepted, WsError> {
+    local list = elements(offered)?
+    local none = Accepted { field: String(), deflate: Option.None }
+    if wanted.isNone() { return Result.Ok(none) }
+    local want = wanted.unwrap()
+    for element in list {
+        switch *element {
+            case Element.Other { }
+            case Element.Deflate(p) {
+                if !p.valid { continue }
+                // This side keeps no window either way, so it says so: the peer can free its own.
+                local field = String("permessage-deflate; server_no_context_takeover")
+                local noTakeover = want.noContextTakeover || p.clientNoTakeover
+                if noTakeover { field.append("; client_no_context_takeover") }
+                if p.serverBits != 0 { appendBits(&field, "server_max_window_bits", p.serverBits) }
+                if want.windowBits < 15 && p.clientBits != 0 {
+                    local bits = p.clientBits < want.windowBits ? p.clientBits : want.windowBits
+                    appendBits(&field, "client_max_window_bits", bits)
+                }
+                local agreed = Deflate {
+                    receiveTakeover: !noTakeover,
+                    send: true,
+                    sendBits: p.serverBits == 0 ? 15 : p.serverBits,
+                    level: want.level,
+                    minSize: want.minSize,
+                }
+                return Result.Ok(Accepted { field: field, deflate: Option.Some(agreed) })
+            }
+        }
+    }
+    return Result.Ok(none)
+}
+
+/// The client side: the field of the request.
+export fn offerExtensions(want: *Compression) -> String {
+    local out = String("permessage-deflate; client_no_context_takeover; client_max_window_bits")
+    if want.noContextTakeover { out.append("; server_no_context_takeover") }
+    if want.windowBits < 15 { appendBits(&out, "server_max_window_bits", want.windowBits) }
+    return out
+}
+
+/// The client side: what the server's answer agrees to. Anything that was not offered fails the handshake.
+export fn checkExtensions(answered: *String, offered: Option<Compression>) -> Result<Option<Deflate>, WsError> {
+    local list = elements(answered)?
+    if list.isEmpty() { return Result.Ok(Option.None) }
+    if offered.isNone() { return Result.Err(handshakeError("an extension that was not offered")) }
+    local want = offered.unwrap()
+    if list.length() != 1 { return Result.Err(handshakeError("more than one extension")) }
+    switch *list.get(0) {
+        case Element.Other { return Result.Err(handshakeError("an extension that was not offered")) }
+        case Element.Deflate(p) {
+            if !p.valid || p.clientBits == ANY_BITS { return Result.Err(handshakeError("bad permessage-deflate answer")) }
+            if want.noContextTakeover && !p.serverNoTakeover {
+                return Result.Err(handshakeError("server_no_context_takeover was not agreed"))
+            }
+            if want.windowBits < 15 && (p.serverBits == 0 || p.serverBits > want.windowBits) {
+                return Result.Err(handshakeError("server_max_window_bits was not agreed"))
+            }
+            return Result.Ok(Option.Some(Deflate {
+                receiveTakeover: !p.serverNoTakeover,
+                send: p.clientNoTakeover,
+                sendBits: p.clientBits == 0 ? 15 : p.clientBits,
+                level: want.level,
+                minSize: want.minSize,
+            }))
+        }
+    }
+}
+
+#if test
+fn accepted(offer: str, want: Compression) -> String {
+    local text = String(offer)
+    return acceptExtensions(&text, Option.Some(want)).unwrap().field.clone()
+}
+
+fn checked(answer: str, want: Compression) -> Result<Option<Deflate>, WsError> {
+    local text = String(answer)
+    return checkExtensions(&text, Option.Some(want))
+}
+
+@test fn theServerAcceptsAPlainOffer() {
+    assert!(accepted("permessage-deflate", compression()).equals("permessage-deflate; server_no_context_takeover"))
+    assert!(accepted("x-foo, PerMessage-Deflate; client_max_window_bits", compression())
+        .equals("permessage-deflate; server_no_context_takeover"))
+    assert!(accepted("", compression()).equals(""))
+    assert!(accepted("x-foo; a=b", compression()).equals(""))
+}
+
+@test fn theServerAnswersTheParametersOfAnOffer() {
+    local offer = "permessage-deflate; server_max_window_bits=10; client_no_context_takeover; server_no_context_takeover"
+    assert!(accepted(offer, compression()).equals(
+        "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=10"))
+    local small = compression()
+    small.windowBits = 11
+    assert!(accepted("permessage-deflate; client_max_window_bits=\"14\"", small).equals(
+        "permessage-deflate; server_no_context_takeover; client_max_window_bits=11"))
+}
+
+@test fn theServerPassesOverAnOfferItCannotServe() {
+    assert!(accepted("permessage-deflate; server_max_window_bits=16", compression()).equals(""))
+    assert!(accepted("permessage-deflate; server_max_window_bits", compression()).equals(""))
+    assert!(accepted("permessage-deflate; unknown", compression()).equals(""))
+    assert!(accepted("permessage-deflate; client_no_context_takeover; client_no_context_takeover", compression()).equals(""))
+    assert!(accepted("permessage-deflate; server_max_window_bits=09, permessage-deflate", compression())
+        .equals("permessage-deflate; server_no_context_takeover"))
+    local text = String("permessage-deflate")
+    assert!(acceptExtensions(&text, Option.None).unwrap().field.equals(""))
+}
+
+@test fn aFieldThatIsNoListIsRefused() {
+    local bad: [str; 6] = ["a b", "a;", "a; =1", "a; b=", "a; b=\"x", "a; b=\"x\\"]
+    for field in bad {
+        local text = String(*field)
+        assert!(acceptExtensions(&text, Option.Some(compression())).isErr())
+    }
+    local long = String(5000 as usize, b',')
+    assert!(acceptExtensions(&long, Option.Some(compression())).isErr())
+    local commas = String(4096 as usize, b',')
+    assert!(acceptExtensions(&commas, Option.Some(compression())).isOk())
+}
+
+@test fn theClientChecksTheAnswerAgainstItsOffer() {
+    local plain = compression()
+    assert!(offerExtensions(&plain).equals("permessage-deflate; client_no_context_takeover; client_max_window_bits"))
+    local d = checked("permessage-deflate", plain).unwrap().unwrap()
+    assert!(d.receiveTakeover && !d.send && d.sendBits == 15)
+    d = checked("permessage-deflate; client_no_context_takeover; server_no_context_takeover; client_max_window_bits=9", plain)
+        .unwrap().unwrap()
+    assert!(!d.receiveTakeover && d.send && d.sendBits == 9)
+    assert!(checked("", plain).unwrap().isNone())
+    assert!(checked("x-foo", plain).isErr())
+    assert!(checked("permessage-deflate, permessage-deflate", plain).isErr())
+    assert!(checked("permessage-deflate; client_max_window_bits", plain).isErr())
+    assert!(checked("permessage-deflate; bits=1", plain).isErr())
+}
+
+@test fn theClientHoldsTheServerToWhatItAsked() {
+    local strict = compression()
+    strict.noContextTakeover = true
+    strict.windowBits = 10
+    local offer = offerExtensions(&strict)
+    assert!(offer.startsWith("permessage-deflate; client_no_context_takeover; client_max_window_bits"))
+    assert!(offer.endsWith("; server_no_context_takeover; server_max_window_bits=10"))
+    assert!(checked("permessage-deflate; server_max_window_bits=10", strict).isErr())
+    assert!(checked("permessage-deflate; server_no_context_takeover", strict).isErr())
+    assert!(checked("permessage-deflate; server_no_context_takeover; server_max_window_bits=11", strict).isErr())
+    assert!(checked("permessage-deflate; server_no_context_takeover; server_max_window_bits=9", strict).isOk())
+    local text = String("permessage-deflate")
+    assert!(checkExtensions(&text, Option.None).isErr())
+}
+#endif

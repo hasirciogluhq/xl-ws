@@ -1,0 +1,1058 @@
+// One open WebSocket over a byte stream (RFC 6455 sections 5 to 7): messages out of frames, control frames between them,
+// the close handshake and the limits. It owns the facts of the connection; `reader` and `writer` move the bytes.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-http" import ByteStream
+from "error" import WsError, closeCodeFor, protocolError, tooBig, misuse
+from "frame" import FrameHead, isControl, OP_CONTINUATION, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, MAX_CONTROL
+from "close" import CloseFrame, readClose, writeClose
+from "utf8" import Utf8Check, isUtf8
+from "extensions" import Deflate
+from "deflate" import Inflater, compressMessage
+from "reader" import Inbound
+from "writer" import Outbound
+
+define CHUNK = 65536        // the most payload taken from a frame at once
+
+export enum Role: u8 {
+    Client
+    Server
+}
+
+/// What a data message carries.
+export enum Kind: u8 {
+    Text
+    Binary
+}
+
+/// The limits of what the peer may send. `settings()` gives the defaults.
+export struct Settings {
+    /// A message that is received whole, or that is compressed, after decompression too.
+    maxMessage: usize
+    /// The payload of one frame.
+    maxFrame: usize
+    /// A message that is read in pieces and is not compressed.
+    maxStreamed: u64
+}
+
+/// 16 MiB a message, 16 MiB a frame, 1 GiB a streamed message.
+export fn settings() -> Settings {
+    return Settings { maxMessage: 16777216, maxFrame: 16777216, maxStreamed: 1073741824 }
+}
+
+export enum Message {
+    Text(String)
+    Binary(String)
+    /// A ping of the peer; the pong is already sent.
+    Ping(String)
+    Pong(String)
+    /// The peer closed, with a code and a reason or without. The close handshake is over.
+    Close(Option<CloseFrame>)
+}
+
+enum State: u8 {
+    Open
+    Closing         // this side sent its close and waits for the peer's
+    Closed          // both sent one
+    Failed          // the connection is not usable any more
+}
+
+/// Moves the text out of a place and leaves an empty one there.
+fn takeString(place: *String) -> String {
+    local out = __builtin_read(place)
+    __builtin_write(place, String())
+    return out
+}
+
+/// It borrows the stream, which must outlive it. It is used by one fiber or thread at a time.
+export class WebSocket {
+    limits: Settings
+    role: Role
+    deflate: Option<Deflate>
+    inflater: Inflater
+    reader: Inbound
+    writer: Outbound
+    state: State
+    peerClosed: Option<CloseFrame>
+    frames: u64                 // received
+    // The message that is being received.
+    active: bool
+    streaming: bool             // the caller takes it in pieces
+    loaded: bool                // a compressed message of a streaming caller, decompressed into `buffer`
+    kind: Kind
+    compressed: bool
+    total: u64                  // payload bytes of its frames so far
+    buffer: String
+    given: usize                // bytes of a loaded message that the caller already has
+    check: Utf8Check
+    // The data frame whose payload is being received.
+    frameOpen: bool
+    frame: FrameHead
+    left: u64
+    // The message that is being sent in parts.
+    sending: bool
+    sendKind: Kind
+    sendCheck: Utf8Check
+
+    /// `deflate` is what the handshake agreed for permessage-deflate, None without it.
+    fn init(self, stream: ByteStream, role: Role, limits: Settings, deflate: Option<Deflate>) {
+        self.limits = limits
+        self.role = role
+        self.inflater = Inflater()
+        switch deflate {
+            case Option.Some(agreed) { self.inflater.takeover = agreed.receiveTakeover }
+            case Option.None { }
+        }
+        self.deflate = deflate
+        self.reader = Inbound(stream)
+        self.writer = Outbound(stream, role == Role.Client)
+        self.state = State.Open
+        self.peerClosed = Option.None
+        self.frames = 0
+        self.active = false
+        self.streaming = false
+        self.loaded = false
+        self.kind = Kind.Binary
+        self.compressed = false
+        self.total = 0
+        self.buffer = String()
+        self.given = 0
+        self.check = Utf8Check { }
+        self.frameOpen = false
+        self.frame = FrameHead { }
+        self.left = 0
+        self.sending = false
+        self.sendKind = Kind.Binary
+        self.sendCheck = Utf8Check { }
+    }
+
+    /// Whether messages may be sent.
+    fn isOpen(self) -> bool { return self.state == State.Open }
+
+    /// Whether nothing more will be received: the close handshake is over or the connection failed. The caller may then
+    /// close the stream; a client should first wait for the server to do so (section 7.1.1).
+    fn isClosed(self) -> bool { return self.state == State.Closed || self.state == State.Failed }
+
+    /// How many frames the peer sent, of any kind: a heartbeat that sees no new one has a silent peer.
+    fn framesReceived(self) -> u64 { return self.frames }
+
+    /// The close of the peer, once it came.
+    fn peerClose(self) -> Option<CloseFrame> {
+        switch self.peerClosed {
+            case Option.Some(f) { return Option.Some(CloseFrame { code: f.code, reason: f.reason.clone() }) }
+            case Option.None { return Option.None }
+        }
+    }
+
+    // ---- receiving ----
+
+    /// The next message, a control frame included, which may come between the frames of a data message. After a protocol
+    /// error the close frame is sent and the connection is closed. An `Io` error of the stream, such as a timeout, loses
+    /// nothing: the call may be repeated.
+    fn receive(self) -> Result<Message, WsError> {
+        if self.isClosed() { return Result.Err(WsError.Closed) }
+        if self.active && self.streaming { return Result.Err(misuse("a streamed message is not read to its end")) }
+        self.streaming = false
+        local got = self.collect()
+        if got.isErr() { return Result.Err(self.fail(got.unwrapErr())) }
+        return got
+    }
+
+    fn collect(self) -> Result<Message, WsError> {
+        while true {
+            if self.frameOpen {
+                while self.left > 0 { self.pull(&self.buffer, CHUNK)? }
+                self.frameOpen = false
+                if self.frame.fin { return self.whole() }
+            }
+            switch self.step()? {
+                case Option.Some(message) { return Result.Ok(message) }
+                case Option.None { }
+            }
+        }
+        return Result.Err(WsError.Closed)
+    }
+
+    /// Waits for the start of the next data message, which is then taken with `read`. Pings are answered and pongs passed
+    /// over; `Closed` when the peer closed instead, and `peerClose` says why.
+    fn nextMessage(self) -> Result<Kind, WsError> {
+        if self.isClosed() { return Result.Err(WsError.Closed) }
+        local resumed = self.active && self.streaming && self.compressed && !self.loaded
+        if self.active && !resumed { return Result.Err(misuse("the last message is not read to its end")) }
+        self.streaming = true
+        local got = self.start()
+        if got.isErr() { return Result.Err(self.fail(got.unwrapErr())) }
+        return got
+    }
+
+    fn start(self) -> Result<Kind, WsError> {
+        while !self.active {
+            switch self.step()? {
+                case Option.Some(message) { self.passOver(message)? }
+                case Option.None { }
+            }
+        }
+        if self.compressed { self.load()? }
+        return Result.Ok(self.kind)
+    }
+
+    /// A control message that came while the caller reads a data message in pieces.
+    fn passOver(self, message: Message) -> Result<bool, WsError> {
+        switch message {
+            case Message.Close { return Result.Err(WsError.Closed) }
+            case Message.Ping, Message.Pong, Message.Text, Message.Binary { return Result.Ok(true) }
+        }
+    }
+
+    /// Receives all frames of the compressed message under way and decompresses it: std has no inflater that takes a
+    /// stream in pieces.
+    fn load(self) -> Result<bool, WsError> {
+        while true {
+            if self.frameOpen {
+                while self.left > 0 { self.pull(&self.buffer, CHUNK)? }
+                self.frameOpen = false
+                if self.frame.fin { break }
+            }
+            switch self.step()? {
+                case Option.Some(message) { self.passOver(message)? }
+                case Option.None { }
+            }
+        }
+        local message = self.inflater.inflate(&self.buffer, self.limits.maxMessage)?
+        if self.kind == Kind.Text && !isUtf8(&message) { return Result.Err(WsError.InvalidUtf8) }
+        self.buffer = message
+        self.given = 0
+        self.loaded = true
+        return Result.Ok(true)
+    }
+
+    /// Appends at least one and at most `max` bytes of the message to `out`; 0 when it was read whole. A piece of a text
+    /// message may end inside a character; the text is checked as it comes, and its end by the call that returns 0.
+    fn read(self, out: *String, max: usize) -> Result<usize, WsError> {
+        if self.isClosed() { return Result.Err(WsError.Closed) }
+        if !self.active || !self.streaming { return Result.Ok(0) }
+        if max == 0 { return Result.Err(misuse("a read of no bytes")) }
+        if self.compressed && !self.loaded { return Result.Err(misuse("nextMessage did not finish")) }
+        local got = self.piece(out, max)
+        if got.isErr() { return Result.Err(self.fail(got.unwrapErr())) }
+        return got
+    }
+
+    fn piece(self, out: *String, max: usize) -> Result<usize, WsError> {
+        if self.loaded {
+            local rest = self.buffer.length() - self.given
+            local n = rest < max ? rest : max
+            out.append(self.buffer.asStr()[self.given..self.given + n])
+            self.given += n
+            if n == 0 { self.done() }
+            return Result.Ok(n)
+        }
+        while true {
+            if self.frameOpen {
+                if self.left > 0 { return self.pull(out, max) }
+                self.frameOpen = false
+                if self.frame.fin {
+                    if self.kind == Kind.Text && !self.check.complete() { return Result.Err(WsError.InvalidUtf8) }
+                    self.done()
+                    return Result.Ok(0)
+                }
+            }
+            switch self.step()? {
+                case Option.Some(message) { self.passOver(message)? }
+                case Option.None { }
+            }
+        }
+        return Result.Err(WsError.Closed)
+    }
+
+    fn done(self) {
+        self.active = false
+        self.loaded = false
+        self.buffer = String()
+    }
+
+    /// The message whose frames are all in `buffer`.
+    fn whole(self) -> Result<Message, WsError> {
+        self.active = false
+        local message = String()
+        if self.compressed {
+            message = self.inflater.inflate(&self.buffer, self.limits.maxMessage)?
+            self.buffer = String()
+            if self.kind == Kind.Text && !isUtf8(&message) { return Result.Err(WsError.InvalidUtf8) }
+        } else {
+            if self.kind == Kind.Text && !self.check.complete() { return Result.Err(WsError.InvalidUtf8) }
+            message = takeString(&self.buffer)
+        }
+        if self.kind == Kind.Text { return Result.Ok(Message.Text(message)) }
+        return Result.Ok(Message.Binary(message))
+    }
+
+    /// Appends payload of the open data frame to `out`.
+    fn pull(self, out: *String, max: usize) -> Result<usize, WsError> {
+        local most = max < CHUNK ? max : CHUNK
+        if self.left < most as u64 { most = self.left as usize }
+        local start = out.length()
+        local n = self.reader.payload(out, most, self.frame.masked, self.frame.mask, self.frame.length - self.left)?
+        self.left -= n as u64
+        if self.kind == Kind.Text && !self.compressed && !self.check.feed((out.ptr as usize + start) as *u8, out.length() - start) {
+            return Result.Err(WsError.InvalidUtf8)
+        }
+        return Result.Ok(n)
+    }
+
+    /// Takes the next frame header. A control frame is carried out and gives its message; a data frame becomes the open
+    /// frame, whose payload is still to be read.
+    fn step(self) -> Result<Option<Message>, WsError> {
+        local head = self.reader.head()?
+        self.frames++
+        if head.masked != (self.role == Role.Server) {
+            return Result.Err(protocolError(head.masked ? "a masked frame from a server" : "a frame of a client is not masked"))
+        }
+        if head.rsv1 && (self.deflate.isNone() || head.opcode == OP_CONTINUATION) {
+            return Result.Err(protocolError("reserved bit set"))
+        }
+        if isControl(head.opcode) {
+            local message = self.control(head)?
+            return Result.Ok(Option.Some(message))
+        }
+        if head.opcode == OP_CONTINUATION {
+            if !self.active { return Result.Err(protocolError("a continuation without a message")) }
+        } else {
+            if self.active { return Result.Err(protocolError("a new message inside a fragmented one")) }
+            self.active = true
+            self.loaded = false
+            self.kind = head.opcode == OP_TEXT ? Kind.Text : Kind.Binary
+            self.compressed = head.rsv1
+            self.total = 0
+            self.buffer.clear()
+            self.check.reset()
+        }
+        // The limits are checked before a byte of the payload is read, and by subtraction, which cannot overflow.
+        if head.length > self.limits.maxFrame as u64 { return Result.Err(tooBig("a frame over the limit")) }
+        local limit = self.streaming && !self.compressed ? self.limits.maxStreamed : self.limits.maxMessage as u64
+        if head.length > limit - self.total { return Result.Err(tooBig("a message over the limit")) }
+        self.total += head.length
+        self.frame = head
+        self.left = head.length
+        self.frameOpen = true
+        return Result.Ok(Option.None)
+    }
+
+    fn control(self, head: FrameHead) -> Result<Message, WsError> {
+        local payload = String()
+        local length = head.length as usize
+        local done: usize = 0
+        while done < length { done += self.reader.payload(&payload, length - done, head.masked, head.mask, done as u64)? }
+        switch head.opcode {
+            case OP_PING {
+                self.writer.frame(OP_PONG, true, false, payload.asStr())?
+                return Result.Ok(Message.Ping(payload))
+            }
+            case OP_PONG { return Result.Ok(Message.Pong(payload)) }
+            default { return self.closedByPeer(&payload) }
+        }
+    }
+
+    fn closedByPeer(self, payload: *String) -> Result<Message, WsError> {
+        local close = readClose(payload)?
+        local answer = String()
+        local said = &close
+        switch *said {
+            case Option.Some(f) {
+                local none = String()
+                writeClose(&answer, f.code, &none)?
+                local kept = CloseFrame { code: f.code, reason: f.reason.clone() }
+                self.peerClosed = Option.Some(kept)
+            }
+            case Option.None { }
+        }
+        if self.state == State.Open {
+            // The peer may be gone already; its close is still reported.
+            local ignored = self.writer.frame(OP_CLOSE, true, false, answer.asStr())
+        }
+        self.state = State.Closed
+        self.active = false
+        self.frameOpen = false
+        self.buffer = String()
+        return Result.Ok(Message.Close(close))
+    }
+
+    /// Ends the connection over a failure, telling the peer when it broke the rules. A failed read is not one.
+    fn fail(self, e: WsError) -> WsError {
+        switch e {
+            case WsError.Io { if !self.writer.broken { return e } }
+            case WsError.Closed, WsError.Abnormal, WsError.Protocol, WsError.InvalidUtf8, WsError.TooBig,
+                WsError.Compression, WsError.Handshake, WsError.Misuse {
+                // A close frame of the peer that ends a streamed read leaves the state as `closedByPeer` set it.
+                if self.state == State.Closed { return e }
+            }
+        }
+        local code = closeCodeFor(&e)
+        if code != 0 && self.state == State.Open {
+            local payload = String()
+            local none = String()
+            if writeClose(&payload, code, &none).isOk() {
+                local ignored = self.writer.frame(OP_CLOSE, true, false, payload.asStr())
+            }
+        }
+        self.state = State.Failed
+        self.active = false
+        self.frameOpen = false
+        self.buffer = String()
+        return e
+    }
+
+    // ---- sending ----
+
+    fn sendFrame(self, opcode: u8, fin: bool, rsv1: bool, data: str) -> Result<bool, WsError> {
+        local sent = self.writer.frame(opcode, fin, rsv1, data)
+        if sent.isErr() { self.state = State.Failed }
+        return sent
+    }
+
+    fn sendMessage(self, opcode: u8, data: *String) -> Result<bool, WsError> {
+        if !self.isOpen() { return Result.Err(WsError.Closed) }
+        if self.sending { return Result.Err(misuse("a message is being sent in parts")) }
+        switch self.deflate {
+            case Option.Some(agreed) {
+                switch compressMessage(&agreed, data) {
+                    case Option.Some(packed) { return self.sendFrame(opcode, true, true, packed.asStr()) }
+                    case Option.None { }
+                }
+            }
+            case Option.None { }
+        }
+        return self.sendFrame(opcode, true, false, data.asStr())
+    }
+
+    /// Sends one text message; `InvalidUtf8`, with nothing sent, when `text` is not UTF-8.
+    fn sendText(self, text: *String) -> Result<bool, WsError> {
+        if !isUtf8(text) { return Result.Err(WsError.InvalidUtf8) }
+        return self.sendMessage(OP_TEXT, text)
+    }
+
+    fn sendBinary(self, data: *String) -> Result<bool, WsError> { return self.sendMessage(OP_BINARY, data) }
+
+    /// Sends a message in parts, each a frame of its own and none compressed; `last` ends it. Pings, pongs and a close
+    /// may be sent between the parts, other messages not. A part of a text message may end inside a character.
+    fn sendPart(self, kind: Kind, part: *String, last: bool) -> Result<bool, WsError> {
+        if !self.isOpen() { return Result.Err(WsError.Closed) }
+        if self.sending && kind != self.sendKind { return Result.Err(misuse("the parts of a message have one kind")) }
+        local check = self.sending ? self.sendCheck : Utf8Check { }
+        if kind == Kind.Text && (!check.feed(part.ptr, part.length()) || (last && !check.complete())) {
+            return Result.Err(WsError.InvalidUtf8)
+        }
+        local opcode: u8 = self.sending ? OP_CONTINUATION : kind == Kind.Text ? OP_TEXT : OP_BINARY
+        self.sendCheck = check
+        self.sendKind = kind
+        self.sending = !last
+        return self.sendFrame(opcode, last, false, part.asStr())
+    }
+
+    fn sendControl(self, opcode: u8, payload: *String) -> Result<bool, WsError> {
+        if !self.isOpen() { return Result.Err(WsError.Closed) }
+        if payload.length() > MAX_CONTROL { return Result.Err(misuse("a control payload over 125 bytes")) }
+        return self.sendFrame(opcode, true, false, payload.asStr())
+    }
+
+    /// Sends a ping; the peer answers with a `Pong` of the same payload.
+    fn ping(self, payload: *String) -> Result<bool, WsError> { return self.sendControl(OP_PING, payload) }
+
+    /// Sends a pong that nothing asked for, a one-way heartbeat (section 5.5.3).
+    fn pong(self, payload: *String) -> Result<bool, WsError> { return self.sendControl(OP_PONG, payload) }
+
+    /// Starts the close handshake; code 0 sends no code. Go on receiving until `Message.Close`, with a timer of your own
+    /// for a peer that never answers.
+    fn close(self, code: u16, reason: *String) -> Result<bool, WsError> {
+        if !self.isOpen() { return Result.Err(WsError.Closed) }
+        local payload = String()
+        writeClose(&payload, code, reason)?
+        self.sendFrame(OP_CLOSE, true, false, payload.asStr())?
+        self.state = State.Closing
+        return Result.Ok(true)
+    }
+}
+
+#if test
+from "std/str/fmtspec" import fmtAppend
+from "github.com/hasirciogluhq/xl-http" import Upgraded
+from "fake" import FakeStream
+from "frame" import writeHead, applyMask, parseHead, Parsed
+from "error" import describe
+
+/// A frame as a peer of `role` receives it: masked when `role` is the server.
+fn peerFrame(role: Role, opcode: u8, fin: bool, rsv1: bool, payload: str) -> String {
+    local out = String()
+    local masked = role == Role.Server
+    writeHead(&out, opcode, fin, rsv1, payload.len as u64, masked, 0x5ec2e7a1)
+    local start = out.length()
+    out.append(payload)
+    if masked && payload.len > 0 { applyMask((out.ptr as usize + start) as *u8, payload.len, 0x5ec2e7a1, 0) }
+    return out
+}
+
+fn add(wire: *String, opcode: u8, fin: bool, payload: str) {
+    local frame = peerFrame(Role.Server, opcode, fin, false, payload)
+    wire.append(&frame)
+}
+
+fn server(fake: *FakeStream) -> WebSocket {
+    return WebSocket(*fake, Role.Server, settings(), Option.None)
+}
+
+/// The next message as one line, such as "text:hi".
+fn shown(socket: *WebSocket) -> String {
+    local got = socket.receive()
+    if got.isErr() {
+        local e = got.unwrapErr()
+        local out = String("error:")
+        out.append(describe(&e))
+        return out
+    }
+    local out = String()
+    switch got.unwrap() {
+        case Message.Text(t) {
+            out.append("text:")
+            out.append(&t)
+        }
+        case Message.Binary(t) {
+            out.append("binary:")
+            out.append(&t)
+        }
+        case Message.Ping(t) {
+            out.append("ping:")
+            out.append(&t)
+        }
+        case Message.Pong(t) {
+            out.append("pong:")
+            out.append(&t)
+        }
+        case Message.Close(f) {
+            out.append("close:")
+            local said = &f
+            switch *said {
+                case Option.Some(c) {
+                    fmtAppend(&out, "{}:", c.code as u32)
+                    out.append(&c.reason)
+                }
+                case Option.None { }
+            }
+        }
+    }
+    return out
+}
+
+/// The first frame in `wire`: its opcode and its unmasked payload.
+fn firstFrame(wire: *String, payload: *String) -> u8 {
+    switch parseHead(wire.asStr()) {
+        case Parsed.Head(head) {
+            payload.clear()
+            payload.append(wire.asStr()[head.size..head.size + head.length as usize])
+            if head.masked && payload.length() > 0 { applyMask(payload.ptr, payload.length(), head.mask, 0) }
+            return head.opcode
+        }
+        case Parsed.Need { panic("no frame was written") }
+        case Parsed.Bad { panic("a bad frame was written") }
+    }
+}
+
+/// The close code written first, 0 when the first frame is no close with a code.
+fn closeSent(wire: *String) -> u16 {
+    if wire.length() == 0 { return 0 }
+    local payload = String()
+    if firstFrame(wire, &payload) != OP_CLOSE || payload.length() < 2 { return 0 }
+    return ((payload.ptr[0] as u16) << 8) | payload.ptr[1] as u16
+}
+
+/// Feeds `wire` to a server and expects it to fail, having sent a close frame with `code`.
+fn failsWith(wire: *String, code: u16) -> bool {
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    while true {
+        local got = socket.receive()
+        if got.isErr() {
+            local sent = fake.output.clone()
+            // Pongs for pings before the failure come first.
+            while sent.length() > 0 && sent.ptr[0] == 0x8a { sent = sent.slice(2 + sent.ptr[1] as usize, sent.length() - 2 - sent.ptr[1] as usize) }
+            return socket.isClosed() && closeSent(&sent) == code && socket.receive().isErr()
+        }
+    }
+    return false
+}
+
+@test fn messagesGoBothWaysBetweenAClientAndAServer() {
+    local lengths: [usize; 6] = [0, 1, 125, 126, 65536, 200000]
+    for n in lengths {
+        for fromClient in 0..2 {
+            local sender = fromClient == 1 ? Role.Client : Role.Server
+            local receiver = fromClient == 1 ? Role.Server : Role.Client
+            local out = FakeStream("")
+            local a = WebSocket(out, sender, settings(), Option.None)
+            local data = String(*n, b'x')
+            assert!(a.sendText(&data).isOk())
+            assert!(a.sendBinary(&data).isOk())
+            local wire = out.sent()
+            local input = FakeStream(wire.asStr())
+            input.step = 7000
+            local b = WebSocket(input, receiver, settings(), Option.None)
+            switch b.receive().unwrap() {
+                case Message.Text(got) { assert!(got.equals(&data)) }
+                default { assert!(false) }
+            }
+            switch b.receive().unwrap() {
+                case Message.Binary(got) { assert!(got.equals(&data)) }
+                default { assert!(false) }
+            }
+        }
+    }
+}
+
+@test fn aFragmentedMessageSplitAtEveryByteReadsTheSame() {
+    local wire = String()
+    add(&wire, OP_TEXT, false, "Hel")
+    add(&wire, OP_PING, true, "p")
+    add(&wire, OP_CONTINUATION, false, "")
+    add(&wire, OP_PONG, true, "q")
+    add(&wire, OP_CONTINUATION, false, "lo \xf0\x9f")
+    add(&wire, OP_CONTINUATION, true, "\x98\x80!")
+    add(&wire, OP_BINARY, true, "\x00\xff")
+    for cut in 1..wire.length() {
+        for step in 0..2 {
+            local fake = FakeStream(wire.asStr())
+            if step == 0 { fake.cut = cut } else { fake.step = cut }
+            local socket = server(&fake)
+            assert!(shown(&socket).equals("ping:p"))
+            assert!(shown(&socket).equals("pong:q"))
+            assert!(shown(&socket).equals("text:Hello \xf0\x9f\x98\x80!"))
+            assert!(shown(&socket).startsWith("binary:") && socket.framesReceived() == 7)
+            local payload = String()
+            assert!(firstFrame(&fake.output, &payload) == OP_PONG && payload.equals("p"))
+        }
+    }
+}
+
+@test fn bytesBufferedAtTheHandoverComeFirst() {
+    // `Upgraded` of xl-http gives what arrived with the handshake before it reads the stream again.
+    local wire = String()
+    add(&wire, OP_TEXT, true, "early")
+    add(&wire, OP_TEXT, true, "late")
+    for cut in 0..wire.length() + 1 {
+        local rest = FakeStream(wire.asStr()[cut..wire.length()])
+        local early = String(wire.asStr()[0..cut])
+        local stream = Upgraded(rest, early)
+        local socket = WebSocket(stream, Role.Server, settings(), Option.None)
+        assert!(shown(&socket).equals("text:early"))
+        assert!(shown(&socket).equals("text:late"))
+    }
+}
+
+@test fn aWrongMaskingDirectionFailsTheConnection() {
+    local bare = peerFrame(Role.Client, OP_TEXT, true, false, "x")          // unmasked
+    assert!(failsWith(&bare, 1002))
+    local masked = peerFrame(Role.Server, OP_TEXT, true, false, "x")
+    local fake = FakeStream(masked.asStr())
+    local client = WebSocket(fake, Role.Client, settings(), Option.None)
+    assert!(client.receive().isErr())
+    local payload = String()
+    assert!(firstFrame(&fake.output, &payload) == OP_CLOSE && payload.ptr[1] == 0xea)
+}
+
+@test fn reservedBitsAndBadOrderFailTheConnection() {
+    local compressed = peerFrame(Role.Server, OP_TEXT, true, true, "x")     // RSV1 without the extension
+    assert!(failsWith(&compressed, 1002))
+    local orphan = String()
+    add(&orphan, OP_CONTINUATION, true, "x")
+    assert!(failsWith(&orphan, 1002))
+    local nested = String()
+    add(&nested, OP_TEXT, false, "a")
+    add(&nested, OP_BINARY, true, "b")
+    assert!(failsWith(&nested, 1002))
+    local reserved = String("\x83\x80\x00\x00\x00\x00")
+    assert!(failsWith(&reserved, 1002))
+    local longPing = String()
+    add(&longPing, OP_PING, true, String(126 as usize, b'p').asStr())
+    assert!(failsWith(&longPing, 1002))
+}
+
+@test fn invalidUtf8FailsTheConnectionAsSoonAsItIsSeen() {
+    local whole = String()
+    add(&whole, OP_TEXT, true, "a\xc0\xafb")
+    assert!(failsWith(&whole, 1007))
+    local cut = String()
+    add(&cut, OP_TEXT, true, "a\xc3")
+    assert!(failsWith(&cut, 1007))
+    // The bad byte is in the first fragment: the failure does not wait for the last one, which never comes.
+    local early = String()
+    add(&early, OP_TEXT, false, "\xed\xa0\x80")
+    assert!(failsWith(&early, 1007))
+}
+
+@test fn aHugeDeclaredLengthIsRefusedBeforeAnythingIsAllocated() {
+    // 2^63 - 1 bytes declared, none sent.
+    local wire = String("\x82\xff\x7f\xff\xff\xff\xff\xff\xff\xff\x01\x02\x03\x04")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    assert!(socket.receive().isErr())
+    assert!(socket.buffer.cap == 0 && socket.reader.ahead.cap < 100000 && closeSent(&fake.output) == 1009)
+}
+
+@test fn fragmentsMayNotPassTheLimitOfAMessage() {
+    local limits = settings()
+    limits.maxMessage = 1000
+    local wire = String()
+    local piece = String(400 as usize, b'a')
+    add(&wire, OP_BINARY, false, piece.asStr())
+    for i in 0..5 { add(&wire, OP_CONTINUATION, false, piece.asStr()) }
+    local fake = FakeStream(wire.asStr())
+    local socket = WebSocket(fake, Role.Server, limits, Option.None)
+    assert!(socket.receive().isErr())
+    assert!(closeSent(&fake.output) == 1009 && socket.reader.ahead.cap < 100000)
+    local exact = String()
+    add(&exact, OP_BINARY, false, piece.asStr())
+    add(&exact, OP_CONTINUATION, false, piece.asStr())
+    add(&exact, OP_CONTINUATION, true, String(200 as usize, b'b').asStr())
+    local ok = FakeStream(exact.asStr())
+    local second = WebSocket(ok, Role.Server, limits, Option.None)
+    assert!(second.receive().isOk())
+    local frame = settings()
+    frame.maxFrame = 100
+    local big = FakeStream(exact.asStr())
+    local third = WebSocket(big, Role.Server, frame, Option.None)
+    assert!(third.receive().isErr() && closeSent(&big.output) == 1009)
+}
+
+@test fn endlessEmptyFragmentsUseNoMemory() {
+    local wire = String()
+    add(&wire, OP_TEXT, false, "")
+    for i in 0..20000 { add(&wire, OP_CONTINUATION, false, "") }
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    local got = socket.receive()
+    assert!(got.isErr() && socket.buffer.cap == 0 && socket.reader.ahead.cap < 100000)
+}
+
+@test fn aPingFloodIsAnsweredWithoutAQueue() {
+    local wire = String()
+    for i in 0..5000 { add(&wire, OP_PING, true, "flood") }
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    for i in 0..5000 {
+        assert!(socket.receive().isOk())
+        assert!(fake.output.length() == 7)          // each pong is out before the next ping is read
+        fake.output.clear()
+    }
+    assert!(socket.writer.buffer.cap < 1000 && socket.reader.ahead.cap < 100000)
+}
+
+@test fn aPeerThatStopsReadingStopsTheReading() {
+    local wire = String()
+    for i in 0..1000 { add(&wire, OP_PING, true, "flood") }
+    local fake = FakeStream(wire.asStr())
+    fake.writeLimit = 70
+    local socket = server(&fake)
+    local answered = 0
+    while socket.receive().isOk() { answered++ }
+    assert!(answered == 10 && socket.isClosed())
+}
+
+@test fn theCloseOfThePeerIsAnsweredOnce() {
+    local wire = String()
+    add(&wire, OP_CLOSE, true, "\x03\xe9bye")
+    for i in 0..1000 { add(&wire, OP_CLOSE, true, "\x03\xe8") }
+    add(&wire, OP_TEXT, true, "after")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    assert!(shown(&socket).equals("close:1001:bye"))
+    assert!(socket.isClosed() && socket.peerClose().unwrap().code == 1001)
+    // Nothing is processed after the close, so there is one reply and no more.
+    assert!(socket.receive().isErr() && socket.receive().isErr())
+    assert!(fake.output.equals("\x88\x02\x03\xe9"))
+    local late = String("x")
+    assert!(socket.sendText(&late).isErr() && socket.ping(&late).isErr())
+}
+
+@test fn anEmptyCloseIsAnsweredWithAnEmptyClose() {
+    local wire = String()
+    add(&wire, OP_CLOSE, true, "")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    assert!(shown(&socket).equals("close:"))
+    assert!(fake.output.equals("\x88\x00") && socket.peerClose().isNone())
+}
+
+@test fn ourCloseWaitsForThePeerAndSendsNothingMore() {
+    local wire = String()
+    add(&wire, OP_TEXT, true, "still coming")
+    add(&wire, OP_PING, true, "")
+    add(&wire, OP_CLOSE, true, "\x03\xe8")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    local reason = String("done")
+    assert!(socket.close(1000, &reason).isOk())
+    assert!(fake.sent().equals("\x88\x06\x03\xe8done"))
+    local text = String("x")
+    assert!(!socket.isOpen() && socket.sendText(&text).isErr() && socket.close(1000, &reason).isErr())
+    assert!(shown(&socket).equals("text:still coming"))
+    assert!(shown(&socket).equals("ping:"))
+    assert!(shown(&socket).equals("close:1000:"))
+    // The pong of section 5.5.2 is the only thing sent: no second close.
+    assert!(fake.output.equals("\x8a\x00") && socket.isClosed())
+}
+
+@test fn badClosesFailTheConnection() {
+    local short = String()
+    add(&short, OP_CLOSE, true, "\x03")
+    assert!(failsWith(&short, 1002))
+    local codes: [str; 4] = ["\x03\xed", "\x03\xee", "\x03\xf7", "\x07\xd0"]      // 1005, 1006, 1015, 2000
+    for code in codes {
+        local wire = String()
+        add(&wire, OP_CLOSE, true, *code)
+        assert!(failsWith(&wire, 1002))
+    }
+    local text = String()
+    add(&text, OP_CLOSE, true, "\x03\xe8\xff")
+    assert!(failsWith(&text, 1007))
+}
+
+@test fn theEndOfTheStreamWithoutACloseIsAbnormal() {
+    local wire = String()
+    add(&wire, OP_TEXT, true, "a")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    assert!(shown(&socket).equals("text:a"))
+    assert!(shown(&socket).equals("error:the stream ended without a close frame"))
+    assert!(socket.isClosed() && fake.output.length() == 0)
+}
+
+@test fn aFailedReadLosesNothingAndMayBeRepeated() {
+    local wire = String()
+    add(&wire, OP_TEXT, false, "tim")
+    add(&wire, OP_PING, true, "now")
+    add(&wire, OP_CONTINUATION, true, "eout")
+    // The stream times out after each byte, as a socket with a read timeout does.
+    local fake = FakeStream("")
+    fake.failWith = -110
+    local socket = server(&fake)
+    local pings = 0
+    local done = false
+    local at: usize = 0
+    while !done {
+        local got = socket.receive()
+        if got.isErr() {
+            assert!(!socket.isClosed() && at < wire.length())
+            local next = String(wire.asStr()[at..at + 1])
+            fake.feed(&next)
+            at++
+            continue
+        }
+        switch got.unwrap() {
+            case Message.Ping(p) { pings++ }
+            case Message.Text(t) {
+                assert!(t.equals("timeout"))
+                done = true
+            }
+            default { assert!(false) }
+        }
+    }
+    assert!(pings == 1)
+}
+
+@test fn aLargeMessageIsReadInPieces() {
+    local wire = String()
+    local piece = String(100000 as usize, b'z')
+    add(&wire, OP_TEXT, false, piece.asStr())
+    add(&wire, OP_PING, true, "mid")
+    add(&wire, OP_CONTINUATION, false, "\xc3")
+    add(&wire, OP_CONTINUATION, true, "\xb6 end")
+    add(&wire, OP_BINARY, true, "next")
+    local limits = settings()
+    limits.maxMessage = 1000            // only for messages that are received whole
+    local fake = FakeStream(wire.asStr())
+    local socket = WebSocket(fake, Role.Server, limits, Option.None)
+    assert!(socket.nextMessage().unwrap() == Kind.Text)
+    local all = String()
+    local part = String()
+    while true {
+        part.clear()
+        local n = socket.read(&part, 4096).unwrap()
+        if n == 0 { break }
+        assert!(n <= 4096 && part.length() == n)
+        all.append(&part)
+    }
+    assert!(all.length() == 100006 && all.endsWith("\xc3\xb6 end"))
+    assert!(socket.read(&part, 10).unwrap() == 0)
+    assert!(socket.nextMessage().unwrap() == Kind.Binary)
+    part.clear()
+    assert!(socket.read(&part, 100).unwrap() == 4 && part.equals("next"))
+}
+
+@test fn aStreamedMessageHasItsLimitAndItsUtf8Check() {
+    local limits = settings()
+    limits.maxStreamed = 10
+    local wire = String()
+    add(&wire, OP_BINARY, false, "12345678")
+    add(&wire, OP_CONTINUATION, true, "901")
+    local fake = FakeStream(wire.asStr())
+    local socket = WebSocket(fake, Role.Server, limits, Option.None)
+    assert!(socket.nextMessage().isOk())
+    local out = String()
+    while true {
+        local got = socket.read(&out, 100)
+        if got.isErr() { break }
+        assert!(got.unwrap() > 0)
+    }
+    assert!(socket.isClosed() && closeSent(&fake.output) == 1009 && out.length() == 8)
+
+    local cut = String()
+    add(&cut, OP_TEXT, true, "ab\xc3")
+    local second = FakeStream(cut.asStr())
+    local other = server(&second)
+    assert!(other.nextMessage().isOk())
+    assert!(other.read(&out, 100).unwrap() == 3)
+    assert!(other.read(&out, 100).isErr() && closeSent(&second.output) == 1007)
+}
+
+@test fn callsOutOfTurnAreRefused() {
+    local wire = String()
+    add(&wire, OP_BINARY, true, "abc")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    local out = String()
+    assert!(socket.read(&out, 10).unwrap() == 0)
+    assert!(socket.nextMessage().isOk())
+    assert!(socket.receive().isErr() && socket.nextMessage().isErr() && socket.read(&out, 0).isErr())
+    assert!(socket.isOpen())
+    assert!(socket.read(&out, 10).unwrap() == 3)
+    assert!(socket.read(&out, 10).unwrap() == 0)
+}
+
+@test fn aCloseEndsAStreamedRead() {
+    local wire = String()
+    add(&wire, OP_BINARY, false, "abc")
+    add(&wire, OP_CLOSE, true, "\x03\xe8")
+    local fake = FakeStream(wire.asStr())
+    local socket = server(&fake)
+    local out = String()
+    assert!(socket.nextMessage().isOk())
+    assert!(socket.read(&out, 10).unwrap() == 3)
+    assert!(socket.read(&out, 10).isErr())
+    assert!(socket.isClosed() && socket.peerClose().unwrap().code == 1000)
+    assert!(fake.output.equals("\x88\x02\x03\xe8"))
+}
+
+@test fn aMessageIsSentInPartsWithControlFramesBetween() {
+    local out = FakeStream("")
+    local socket = WebSocket(out, Role.Server, settings(), Option.None)
+    local first = String("a\xc3")
+    local second = String("\xb6")
+    local none = String()
+    assert!(socket.sendPart(Kind.Text, &first, false).isOk())
+    assert!(socket.sendText(&none).isErr() && socket.sendPart(Kind.Binary, &none, true).isErr())
+    assert!(socket.ping(&none).isOk())
+    assert!(socket.sendPart(Kind.Text, &second, true).isOk())
+    assert!(out.sent().equals("\x01\x02a\xc3\x89\x00\x80\x01\xb6"))
+    local bad = String("\xff")
+    assert!(socket.sendPart(Kind.Text, &bad, false).isErr() && out.output.length() == 0)
+    assert!(socket.sendPart(Kind.Text, &first, true).isErr() && out.output.length() == 0)
+    assert!(socket.sendText(&none).isOk())
+}
+
+@test fn whatMayNotBeSentIsRefused() {
+    local out = FakeStream("")
+    local socket = WebSocket(out, Role.Server, settings(), Option.None)
+    local bad = String("\xc0")
+    local long = String(126 as usize, b'x')
+    local none = String()
+    assert!(socket.sendText(&bad).isErr() && socket.ping(&long).isErr() && socket.pong(&long).isErr())
+    assert!(socket.close(1006, &none).isErr())
+    assert!(out.output.length() == 0 && socket.isOpen())
+}
+
+fn agreed(takeover: bool) -> Option<Deflate> {
+    return Option.Some(Deflate { receiveTakeover: takeover, send: true, sendBits: 15, level: 6, minSize: 0 })
+}
+
+@test fn compressedMessagesGoBothWays() {
+    local out = FakeStream("")
+    local client = WebSocket(out, Role.Client, settings(), agreed(false))
+    local text = String()
+    for i in 0..500 { text.append("compress me ") }
+    assert!(client.sendText(&text).isOk())
+    assert!(client.sendText(&text).isOk())
+    local wire = out.sent()
+    assert!(wire.length() < 400 && wire.ptr[0] == 0xc1)         // FIN, RSV1, text
+    local input = FakeStream(wire.asStr())
+    input.step = 5
+    local server = WebSocket(input, Role.Server, settings(), agreed(false))
+    for i in 0..2 {
+        switch server.receive().unwrap() {
+            case Message.Text(got) { assert!(got.equals(&text)) }
+            default { assert!(false) }
+        }
+    }
+}
+
+@test fn aCompressedMessageMayBeFragmentedAndReadInPieces() {
+    // The fragmented "Hello" of RFC 7692 section 7.2.3.1, then the same with context takeover (7.2.3.2).
+    local wire = String()
+    local one = peerFrame(Role.Server, OP_TEXT, false, true, "\xf2\x48\xcd")
+    local two = peerFrame(Role.Server, OP_PING, true, false, "")
+    local three = peerFrame(Role.Server, OP_CONTINUATION, true, false, "\xc9\xc9\x07\x00")
+    local four = peerFrame(Role.Server, OP_TEXT, true, true, "\xf2\x00\x11\x00\x00")
+    wire.append(&one)
+    wire.append(&two)
+    wire.append(&three)
+    wire.append(&four)
+    local fake = FakeStream(wire.asStr())
+    local socket = WebSocket(fake, Role.Server, settings(), agreed(true))
+    assert!(shown(&socket).equals("ping:"))
+    assert!(shown(&socket).equals("text:Hello"))
+    assert!(socket.nextMessage().unwrap() == Kind.Text)
+    local out = String()
+    while socket.read(&out, 2).unwrap() > 0 { }
+    assert!(out.equals("Hello"))
+}
+
+@test fn theCompressionBitBelongsToTheFirstFrameOnly() {
+    local wire = String()
+    local one = peerFrame(Role.Server, OP_TEXT, false, true, "\xf2\x48\xcd")
+    local two = peerFrame(Role.Server, OP_CONTINUATION, true, true, "\xc9\xc9\x07\x00")
+    wire.append(&one)
+    wire.append(&two)
+    local fake = FakeStream(wire.asStr())
+    local socket = WebSocket(fake, Role.Server, settings(), agreed(false))
+    assert!(socket.receive().isErr() && closeSent(&fake.output) == 1002)
+}
+
+@test fn aDecompressionBombClosesWithTooBig() {
+    local out = FakeStream("")
+    local client = WebSocket(out, Role.Client, settings(), agreed(false))
+    local zeros = String(2000000 as usize, 0 as u8)
+    assert!(client.sendBinary(&zeros).isOk())
+    local wire = out.sent()
+    assert!(wire.length() < 10000)
+    local limits = settings()
+    limits.maxMessage = 100000
+    local input = FakeStream(wire.asStr())
+    local socket = WebSocket(input, Role.Server, limits, agreed(false))
+    assert!(socket.receive().isErr() && closeSent(&input.output) == 1009)
+}
+
+@test fn brokenCompressedDataAndCompressedBadTextClose() {
+    local garbage = peerFrame(Role.Server, OP_BINARY, true, true, "\x06\x00")
+    local fake = FakeStream(garbage.asStr())
+    local socket = WebSocket(fake, Role.Server, settings(), agreed(false))
+    assert!(socket.receive().isErr() && closeSent(&fake.output) == 1007)
+    local out = FakeStream("")
+    local client = WebSocket(out, Role.Client, settings(), agreed(false))
+    local bad = String(200 as usize, 0xff as u8)
+    assert!(client.sendBinary(&bad).isOk())
+    local wire = out.sent()
+    wire.ptr[0] = 0xc1                  // the same message as text
+    local input = FakeStream(wire.asStr())
+    local second = WebSocket(input, Role.Server, settings(), agreed(false))
+    assert!(second.receive().isErr() && closeSent(&input.output) == 1007)
+}
+#endif

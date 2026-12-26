@@ -1,0 +1,76 @@
+// The one place that calls the `ByteStream` of xl-http. Everything else sees `WsError`.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-http" import ByteStream
+from "error" import WsError
+
+/// Appends at least one and at most `max` bytes of the stream to `into`. The end of the stream is `Abnormal`: a WebSocket
+/// ends with a close frame, after which nothing more is read.
+export fn receive(stream: ByteStream, into: *String, max: usize) -> Result<usize, WsError> {
+    switch stream.read(into, max) {
+        case Result.Ok(n) {
+            if n == 0 { return Result.Err(WsError.Abnormal) }
+            return Result.Ok(n)
+        }
+        case Result.Err(code) { return Result.Err(WsError.Io(code)) }
+    }
+}
+
+/// Writes all of `data`, in as many calls as the stream needs. `data` is a view: a short write is continued without a copy.
+export fn sendAll(stream: ByteStream, data: str) -> Result<bool, WsError> {
+    local done: usize = 0
+    while done < data.len {
+        switch stream.write(data[done..data.len]) {
+            case Result.Ok(n) {
+                // The stream says it failed; it must not be tried again.
+                if n == 0 { return Result.Err(WsError.Closed) }
+                done += n
+            }
+            case Result.Err(code) { return Result.Err(WsError.Io(code)) }
+        }
+    }
+    return Result.Ok(true)
+}
+
+#if test
+from "fake" import FakeStream
+
+@test fn shortWritesAreFinished() {
+    local fake = FakeStream("")
+    fake.writeStep = 1
+    assert!(sendAll(fake, "abcdef").isOk())
+    assert!(fake.output.equals("abcdef"))
+}
+
+@test fn aFailedWriteCarriesItsCodeAndAZeroWriteIsNotRetried() {
+    local fake = FakeStream("")
+    fake.writeLimit = 3
+    switch sendAll(fake, "abcdef") {
+        case Result.Ok(_) { assert!(false) }
+        case Result.Err(e) {
+            switch e {
+                case WsError.Io(code) { assert!(code == -2) }
+                default { assert!(false) }
+            }
+        }
+    }
+    local dead = FakeStream("")
+    dead.zeroWrites = true
+    assert!(sendAll(dead, "abc").isErr() && dead.writes == 1)
+}
+
+@test fn theEndOfTheStreamIsAbnormal() {
+    local fake = FakeStream("")
+    local into = String()
+    switch receive(fake, &into, 16) {
+        case Result.Ok(_) { assert!(false) }
+        case Result.Err(e) {
+            switch e {
+                case WsError.Abnormal { }
+                default { assert!(false) }
+            }
+        }
+    }
+}
+#endif

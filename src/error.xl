@@ -1,0 +1,67 @@
+// The failures of a WebSocket, and the close code that answers each.
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/testing/assert" import assert
+
+export enum WsError {
+    /// The stream failed with this code.
+    Io(i32)
+    /// The connection is closed: nothing more is sent or received.
+    Closed
+    /// The stream ended without a close frame.
+    Abnormal
+    /// The peer broke the protocol.
+    Protocol(String)
+    /// A text message or close reason is not UTF-8.
+    InvalidUtf8
+    /// A frame or a message is over a limit of the settings.
+    TooBig(String)
+    /// A compressed message cannot be decompressed.
+    Compression
+    /// The opening handshake is not acceptable.
+    Handshake(String)
+    /// The caller asked for what cannot be done: an argument that may not be sent, or a call out of turn.
+    Misuse(String)
+}
+
+export fn protocolError(why: str) -> WsError { return WsError.Protocol(String(why)) }
+
+export fn tooBig(why: str) -> WsError { return WsError.TooBig(String(why)) }
+
+export fn misuse(why: str) -> WsError { return WsError.Misuse(String(why)) }
+
+export fn handshakeError(why: str) -> WsError { return WsError.Handshake(String(why)) }
+
+export fn describe(e: *WsError) -> String {
+    switch *e {
+        case WsError.Io(code) { return format("the stream failed with code {}", code) }
+        case WsError.Closed { return String("the connection is closed") }
+        case WsError.Abnormal { return String("the stream ended without a close frame") }
+        case WsError.Protocol(why) { return format("protocol error: {}", &why) }
+        case WsError.InvalidUtf8 { return String("invalid UTF-8") }
+        case WsError.TooBig(why) { return format("too big: {}", &why) }
+        case WsError.Compression { return String("invalid compressed data") }
+        case WsError.Handshake(why) { return format("handshake refused: {}", &why) }
+        case WsError.Misuse(why) { return format("cannot do that: {}", &why) }
+    }
+}
+
+/// The status code of the close frame that answers `e` (RFC 6455 section 7.4.1), 0 when none is sent.
+export fn closeCodeFor(e: *WsError) -> u16 {
+    switch *e {
+        case WsError.Protocol { return 1002 }
+        case WsError.InvalidUtf8, WsError.Compression { return 1007 }
+        case WsError.TooBig { return 1009 }
+        case WsError.Io, WsError.Closed, WsError.Abnormal, WsError.Handshake, WsError.Misuse { return 0 }
+    }
+}
+
+@test fn eachProtocolFailureHasItsCloseCode() {
+    local protocol = protocolError("x")
+    local utf = WsError.InvalidUtf8
+    local big = tooBig("y")
+    local closed = WsError.Closed
+    assert!(closeCodeFor(&protocol) == 1002 && closeCodeFor(&utf) == 1007)
+    assert!(closeCodeFor(&big) == 1009 && closeCodeFor(&closed) == 0)
+    assert!(describe(&big).equals("too big: y"))
+}

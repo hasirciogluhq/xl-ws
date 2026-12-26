@@ -1,0 +1,168 @@
+// The receiving side of a connection: what was read from the stream and not used yet, and from it frame headers and
+// unmasked payload. It knows the wire format, not the rules of messages.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "std/mem/memory" import memcpy
+from "github.com/hasirciogluhq/xl-http" import ByteStream
+from "error" import WsError
+from "frame" import FrameHead, Parsed, parseHead, applyMask, isControl
+from "io" import receive
+
+define PIECE = 16384        // bytes asked from the stream at once
+define DIRECT = 4096        // a payload piece this long is read straight into its destination
+
+/// It borrows the stream, which must outlive it.
+export class Inbound {
+    stream: ByteStream
+    ahead: String           // received, from `taken` on not used
+    taken: usize
+
+    fn init(self, stream: ByteStream) {
+        self.stream = stream
+        self.ahead = String()
+        self.taken = 0
+    }
+
+    fn buffered(self) -> usize { return self.ahead.length() - self.taken }
+
+    /// Receives more behind what is buffered.
+    fn fill(self) -> Result<usize, WsError> {
+        if self.buffered() == 0 {
+            self.ahead.clear()
+            self.taken = 0
+        } else if self.taken >= PIECE {
+            // Only the start of a header or of a short payload is left, so the move is small.
+            local left = self.buffered()
+            for i in 0..left { self.ahead.ptr[i] = self.ahead.ptr[self.taken + i] }
+            self.ahead.len = left
+            self.ahead.ptr[left] = 0
+            self.taken = 0
+        }
+        return receive(self.stream, &self.ahead, PIECE)
+    }
+
+    /// The next frame header. A control frame is only taken when its payload, at most 125 bytes, has arrived too, so that
+    /// reading it cannot fail. A stream that fails leaves everything as it was, and the call may be repeated.
+    fn head(self) -> Result<FrameHead, WsError> {
+        while true {
+            switch parseHead(self.ahead.asStr()[self.taken..self.ahead.length()]) {
+                case Parsed.Head(head) {
+                    if !isControl(head.opcode) || self.buffered() >= head.size + head.length as usize {
+                        self.taken += head.size
+                        return Result.Ok(head)
+                    }
+                    self.fill()?
+                }
+                case Parsed.Bad(e) { return Result.Err(e) }
+                case Parsed.Need { self.fill()? }
+            }
+        }
+        return Result.Err(WsError.Closed)
+    }
+
+    /// Appends at least one and at most `max` bytes of the payload under way to `out`, unmasked; `max` is not above what is
+    /// left of the frame and not 0. `offset` counts the payload bytes before these.
+    fn payload(self, out: *String, max: usize, masked: bool, mask: u32, offset: u64) -> Result<usize, WsError> {
+        local start = out.length()
+        local n: usize = 0
+        if self.buffered() == 0 && max >= DIRECT {
+            out.reserve(start + max)
+            n = receive(self.stream, out, max)?
+        } else {
+            if self.buffered() == 0 { self.fill()? }
+            n = self.buffered() < max ? self.buffered() : max
+            out.append(self.ahead.asStr()[self.taken..self.taken + n])
+            self.taken += n
+        }
+        if masked && out.length() > start { applyMask((out.ptr as usize + start) as *u8, out.length() - start, mask, offset) }
+        return Result.Ok(n)
+    }
+}
+
+#if test
+from "fake" import FakeStream
+from "frame" import writeHead, OP_BINARY
+
+/// One masked frame whose payload is `n` bytes counting up.
+fn maskedFrame(n: usize, mask: u32) -> String {
+    local frame = String()
+    writeHead(&frame, OP_BINARY, true, false, n as u64, true, mask)
+    local start = frame.length()
+    for i in 0..n { frame.push((i % 251) as u8) }
+    if n > 0 { applyMask((frame.ptr as usize + start) as *u8, n, mask, 0) }
+    return frame
+}
+
+/// Reads one frame whole and checks its payload.
+fn readsFrame(reader: *Inbound, n: usize, chunk: usize) -> bool {
+    local head = reader.head().unwrap()
+    if head.length != n as u64 { return false }
+    local out = String()
+    local done: usize = 0
+    while done < n {
+        local max = n - done < chunk ? n - done : chunk
+        done += reader.payload(&out, max, head.masked, head.mask, done as u64).unwrap()
+    }
+    for i in 0..n {
+        if out.ptr[i] != (i % 251) as u8 { return false }
+    }
+    return out.length() == n
+}
+
+@test fn framesCutAtAnyByteAreReadWhole() {
+    local two = maskedFrame(130, 0xa1b2c3d4)
+    local second = maskedFrame(7, 0x01020304)
+    two.append(&second)
+    for cut in 1..two.length() {
+        local fake = FakeStream(two.asStr())
+        fake.cut = cut
+        local reader = Inbound(fake)
+        assert!(readsFrame(&reader, 130, 1000))
+        assert!(readsFrame(&reader, 7, 1000))
+        assert!(reader.buffered() == 0)
+    }
+}
+
+@test fn oneByteReadsAndSmallChunksKeepTheMaskInStep() {
+    local frame = maskedFrame(1000, 0xdeadbeef)
+    local fake = FakeStream(frame.asStr())
+    fake.step = 1
+    local reader = Inbound(fake)
+    assert!(readsFrame(&reader, 1000, 3))
+}
+
+@test fn manySmallFramesAndALargeOneReuseTheBuffer() {
+    local input = String()
+    for i in 0..3000 {
+        local frame = maskedFrame(20, i as u32)
+        input.append(&frame)
+    }
+    local large = maskedFrame(200000, 77)
+    input.append(&large)
+    local fake = FakeStream(input.asStr())
+    local reader = Inbound(fake)
+    for i in 0..3000 { assert!(readsFrame(&reader, 20, 64)) }
+    assert!(readsFrame(&reader, 200000, 65536))
+    assert!(reader.ahead.cap < 100000)
+}
+
+@test fn anEndInsideAFrameIsAbnormal() {
+    local frame = maskedFrame(10, 5)
+    for n in 0..frame.length() {
+        local fake = FakeStream(frame.asStr()[0..n])
+        local reader = Inbound(fake)
+        local head = reader.head()
+        if head.isErr() { continue }
+        local h = head.unwrap()
+        local out = String()
+        local done: usize = 0
+        local failed = false
+        while done < 10 && !failed {
+            local got = reader.payload(&out, 10 - done, h.masked, h.mask, done as u64)
+            if got.isErr() { failed = true } else { done += got.unwrap() }
+        }
+        assert!(failed)
+    }
+}
+#endif
