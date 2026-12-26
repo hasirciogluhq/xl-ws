@@ -18,11 +18,11 @@ define ANY_BITS = 255
 
 /// What one side wants of permessage-deflate. `compression()` gives the defaults.
 export struct Compression {
-    /// 1 (fast) to 9 (small), as for std/compress.
+    /// 1 (fast) to 9 (small); 0 stores without compressing.
     level: i32
     /// Shorter messages are sent as they are.
     minSize: usize
-    /// Ask the peer to keep no window between its messages, which saves up to 32 KiB a connection here.
+    /// Keep no window between messages in either direction. Repeated text then compresses worse.
     noContextTakeover: bool
     /// The largest window the peer is asked to use, 9 to 15.
     windowBits: u8
@@ -36,10 +36,10 @@ export fn compression() -> Compression {
 export struct Deflate {
     /// The peer's messages may refer back into its earlier ones.
     receiveTakeover: bool
-    /// Messages of this side may be compressed. False for a client whose server did not agree to
-    /// `client_no_context_takeover`: the compressor of std ends every message with a final block, which a peer that keeps
-    /// its window may not expect.
-    send: bool
+    /// The window the peer's compressor may use.
+    receiveBits: u8
+    /// This side's messages may refer back into its earlier ones.
+    sendTakeover: bool
     /// The window this side's compressor may use.
     sendBits: u8
     level: i32
@@ -189,18 +189,21 @@ export fn acceptExtensions(offered: *String, wanted: Option<Compression>) -> Res
             case Element.Other { }
             case Element.Deflate(p) {
                 if !p.valid { continue }
-                // This side keeps no window either way, so it says so: the peer can free its own.
-                local field = String("permessage-deflate; server_no_context_takeover")
-                local noTakeover = want.noContextTakeover || p.clientNoTakeover
-                if noTakeover { field.append("; client_no_context_takeover") }
+                local field = String(NAME)
+                local serverNo = want.noContextTakeover || p.serverNoTakeover
+                local clientNo = want.noContextTakeover || p.clientNoTakeover
+                if serverNo { field.append("; server_no_context_takeover") }
+                if clientNo { field.append("; client_no_context_takeover") }
                 if p.serverBits != 0 { appendBits(&field, "server_max_window_bits", p.serverBits) }
+                local receiveBits: u8 = 15
                 if want.windowBits < 15 && p.clientBits != 0 {
-                    local bits = p.clientBits < want.windowBits ? p.clientBits : want.windowBits
-                    appendBits(&field, "client_max_window_bits", bits)
+                    receiveBits = p.clientBits < want.windowBits ? p.clientBits : want.windowBits
+                    appendBits(&field, "client_max_window_bits", receiveBits)
                 }
                 local agreed = Deflate {
-                    receiveTakeover: !noTakeover,
-                    send: true,
+                    receiveTakeover: !clientNo,
+                    receiveBits: receiveBits,
+                    sendTakeover: !serverNo,
                     sendBits: p.serverBits == 0 ? 15 : p.serverBits,
                     level: want.level,
                     minSize: want.minSize,
@@ -214,8 +217,8 @@ export fn acceptExtensions(offered: *String, wanted: Option<Compression>) -> Res
 
 /// The client side: the field of the request.
 export fn offerExtensions(want: *Compression) -> String {
-    local out = String("permessage-deflate; client_no_context_takeover; client_max_window_bits")
-    if want.noContextTakeover { out.append("; server_no_context_takeover") }
+    local out = String("permessage-deflate; client_max_window_bits")
+    if want.noContextTakeover { out.append("; client_no_context_takeover; server_no_context_takeover") }
     if want.windowBits < 15 { appendBits(&out, "server_max_window_bits", want.windowBits) }
     return out
 }
@@ -239,7 +242,9 @@ export fn checkExtensions(answered: *String, offered: Option<Compression>) -> Re
             }
             return Result.Ok(Option.Some(Deflate {
                 receiveTakeover: !p.serverNoTakeover,
-                send: p.clientNoTakeover,
+                receiveBits: p.serverBits == 0 ? 15 : p.serverBits,
+                // Keeping no window is always allowed, agreed or not.
+                sendTakeover: !(p.clientNoTakeover || want.noContextTakeover),
                 sendBits: p.clientBits == 0 ? 15 : p.clientBits,
                 level: want.level,
                 minSize: want.minSize,
@@ -260,9 +265,12 @@ fn checked(answer: str, want: Compression) -> Result<Option<Deflate>, WsError> {
 }
 
 @test fn theServerAcceptsAPlainOffer() {
-    assert!(accepted("permessage-deflate", compression()).equals("permessage-deflate; server_no_context_takeover"))
-    assert!(accepted("x-foo, PerMessage-Deflate; client_max_window_bits", compression())
-        .equals("permessage-deflate; server_no_context_takeover"))
+    assert!(accepted("permessage-deflate", compression()).equals("permessage-deflate"))
+    assert!(accepted("x-foo, PerMessage-Deflate; client_max_window_bits", compression()).equals("permessage-deflate"))
+    local none = compression()
+    none.noContextTakeover = true
+    assert!(accepted("permessage-deflate", none)
+        .equals("permessage-deflate; server_no_context_takeover; client_no_context_takeover"))
     assert!(accepted("", compression()).equals(""))
     assert!(accepted("x-foo; a=b", compression()).equals(""))
 }
@@ -274,7 +282,11 @@ fn checked(answer: str, want: Compression) -> Result<Option<Deflate>, WsError> {
     local small = compression()
     small.windowBits = 11
     assert!(accepted("permessage-deflate; client_max_window_bits=\"14\"", small).equals(
-        "permessage-deflate; server_no_context_takeover; client_max_window_bits=11"))
+        "permessage-deflate; client_max_window_bits=11"))
+    local text = String("permessage-deflate; client_max_window_bits")
+    local got = acceptExtensions(&text, Option.Some(small)).unwrap()
+    local d = got.deflate.unwrap()
+    assert!(d.receiveBits == 11 && d.sendBits == 15 && d.receiveTakeover && d.sendTakeover)
 }
 
 @test fn theServerPassesOverAnOfferItCannotServe() {
@@ -283,7 +295,7 @@ fn checked(answer: str, want: Compression) -> Result<Option<Deflate>, WsError> {
     assert!(accepted("permessage-deflate; unknown", compression()).equals(""))
     assert!(accepted("permessage-deflate; client_no_context_takeover; client_no_context_takeover", compression()).equals(""))
     assert!(accepted("permessage-deflate; server_max_window_bits=09, permessage-deflate", compression())
-        .equals("permessage-deflate; server_no_context_takeover"))
+        .equals("permessage-deflate"))
     local text = String("permessage-deflate")
     assert!(acceptExtensions(&text, Option.None).unwrap().field.equals(""))
 }
@@ -302,12 +314,14 @@ fn checked(answer: str, want: Compression) -> Result<Option<Deflate>, WsError> {
 
 @test fn theClientChecksTheAnswerAgainstItsOffer() {
     local plain = compression()
-    assert!(offerExtensions(&plain).equals("permessage-deflate; client_no_context_takeover; client_max_window_bits"))
+    assert!(offerExtensions(&plain).equals("permessage-deflate; client_max_window_bits"))
     local d = checked("permessage-deflate", plain).unwrap().unwrap()
-    assert!(d.receiveTakeover && !d.send && d.sendBits == 15)
+    assert!(d.receiveTakeover && d.sendTakeover && d.sendBits == 15 && d.receiveBits == 15)
     d = checked("permessage-deflate; client_no_context_takeover; server_no_context_takeover; client_max_window_bits=9", plain)
         .unwrap().unwrap()
-    assert!(!d.receiveTakeover && d.send && d.sendBits == 9)
+    assert!(!d.receiveTakeover && !d.sendTakeover && d.sendBits == 9 && d.receiveBits == 15)
+    d = checked("permessage-deflate; server_max_window_bits=12", plain).unwrap().unwrap()
+    assert!(d.receiveBits == 12 && d.sendBits == 15)
     assert!(checked("", plain).unwrap().isNone())
     assert!(checked("x-foo", plain).isErr())
     assert!(checked("permessage-deflate, permessage-deflate", plain).isErr())
@@ -320,9 +334,13 @@ fn checked(answer: str, want: Compression) -> Result<Option<Deflate>, WsError> {
     strict.noContextTakeover = true
     strict.windowBits = 10
     local offer = offerExtensions(&strict)
-    assert!(offer.startsWith("permessage-deflate; client_no_context_takeover; client_max_window_bits"))
+    assert!(offer.startsWith("permessage-deflate; client_max_window_bits; client_no_context_takeover"))
     assert!(offer.endsWith("; server_no_context_takeover; server_max_window_bits=10"))
+    local kept = checked("permessage-deflate; server_no_context_takeover; server_max_window_bits=10", strict)
+        .unwrap().unwrap()
+    assert!(!kept.sendTakeover)
     assert!(checked("permessage-deflate; server_max_window_bits=10", strict).isErr())
+    // The window is asked for too, so this alone is not enough.
     assert!(checked("permessage-deflate; server_no_context_takeover", strict).isErr())
     assert!(checked("permessage-deflate; server_no_context_takeover; server_max_window_bits=11", strict).isErr())
     assert!(checked("permessage-deflate; server_no_context_takeover; server_max_window_bits=9", strict).isOk())

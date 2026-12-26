@@ -31,17 +31,18 @@ Status of each part of the RFCs, with the test under `src/` that proves it. "par
 |---|---|---|---|
 | 5, 7.1 | Negotiation and parameters | done | `extensions.xl: theServerAnswersTheParametersOfAnOffer`, `theServerPassesOverAnOfferItCannotServe`, `theClientHoldsTheServerToWhatItAsked` |
 | 6 | RSV1 on the first frame only | done | `socket.xl: theCompressionBitBelongsToTheFirstFrameOnly` |
-| 7.2.2 | Decompression | done; a compressed message is held whole, up to `maxMessage` | `deflate.xl: theExamplesOfTheRfcDecompress` |
-| 7.2.1, 7.2.3.4 | Compression | partial: std DEFLATE ends each output with a final block, so one zero byte is appended and no window is kept between sent messages | `deflate.xl: whatIsCompressedComesBack` |
-| 7.1.1 | Context takeover | partial: kept when receiving, never when sending; a side that did not agree to `no_context_takeover` sends uncompressed | `deflate.xl: aPeerThatKeepsItsWindowIsUnderstood`, `theWindowStaysAtItsSize` |
-| 7.1.2 | Window bits | done: a message longer than the peer's window is sent uncompressed | `deflate.xl: whatDoesNotCompressIsSentAsItIs` |
+| 7.2.1 | Compression | done: sync flush, the last four bytes removed | `deflate.xl: aMessageKeptInTheWindowGetsShorter`, `whatDoesNotCompressIsSentAsItIs` |
+| 7.2.2, 7.2.3 | Decompression, whole or in pieces | done | `deflate.xl: theExamplesOfTheRfcDecompress`, `piecesGiveTheSameMessage`; `socket.xl: aCompressedMessageIsStreamedWithItsOwnLimit` |
+| 7.2.3.4 | A peer that ends with a final block | done | `deflate.xl: theWindowIsKeptAfterAFinalBlock` |
+| 7.1.1 | Context takeover | done, both directions | `deflate.xl: aPeerThatKeepsItsWindowIsUnderstood`, `withoutAKeptWindowEveryMessageStandsAlone` |
+| 7.1.2 | Window bits | done, both directions | `deflate.xl: aSmallWindowIsKeptToByBothSides`; `extensions.xl: theServerAnswersTheParametersOfAnOffer` |
 
 ## RFC 8441 and RFC 9220 (Extended CONNECT)
 
 | Subject | Status | Test |
 |---|---|---|
 | Handshake rules without key and accept | done | `handshake.xl: anExtendedConnectNeedsNoKey`, `anExtendedConnectAnswerIsAnyTwoHundred` |
-| Wiring to HTTP/2 and HTTP/3 | not done and not tested against a real xl-http connection: xl-http 0.1.0 has HTTP/1.1 only | none |
+| Wiring to HTTP/2 and HTTP/3 | not done and not tested against a real xl-http connection: xl-http has the streams, xl-ws has no helper yet | none |
 
 ## Autobahn test suite
 

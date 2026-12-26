@@ -1,94 +1,176 @@
-// Messages of permessage-deflate (RFC 7692 section 7.2), compressed and decompressed with std/compress, which has no
-// sync flush and no history of its own:
-// - a message is compressed alone and ends with a final block, which section 7.2.3.4 allows. This side keeps no window.
-// - a peer that keeps its window is served by putting the window in front of the message as a stored block, so that the
-//   references of the message reach into it.
+// Messages of permessage-deflate (RFC 7692 section 7.2) on the streams of xl-compress: the four bytes a sender takes off
+// and a receiver puts back, what is kept between messages, and the limit of each one. The only module that uses a codec.
 from "std/str/string" import String
 from "std/collections/option" import Option
 from "std/collections/result" import Result
 from "std/testing/assert" import assert
-from "std/compress/deflate" import deflate
-from "std/compress/inflate" import inflateAt, STATUS_OK, STATUS_LIMIT
+from "github.com/hasirciogluhq/xl-compress" import Deflater, deflateSettings, Inflater, inflateSettings, Format, Flush,
+    Status, Progress, DecodeError, UNLIMITED
 from "error" import WsError, tooBig
 from "extensions" import Deflate
 
-define WINDOW = 32768
+/// The end of a sync flush, which is not sent (section 7.2.1).
+define TAIL = "\x00\x00\xff\xff"
+/// A buffer that grew beyond this is not kept for the life of the connection.
 define KEPT = 1048576
-define MOST = 0x7fffffff
 
-/// The payload of the compressed form of `data`, or None when it is to be sent as it is: compression was not agreed, the
-/// message is short, it does not fit the agreed window, or it would not get smaller.
-export fn compressMessage(agreed: *Deflate, data: *String) -> Option<String> {
-    local n = data.length()
-    if !agreed.send || n < agreed.minSize || n == 0 { return Option.None }
-    // A match cannot reach further back than the message is long, so a short message respects a small window.
-    if agreed.sendBits < 15 && n > (1 as usize) << (agreed.sendBits as usize) { return Option.None }
-    local out = deflate(data, agreed.level)
-    out.push(0)             // the empty stored block that section 7.2.3.4 puts after a final block
-    if out.length() >= n { return Option.None }
-    return Option.Some(out)
+/// Compresses the messages of this side, in their order. The compressor, about 400 KiB, is made for the first message that
+/// needs it.
+export class Compressor {
+    agreed: Deflate
+    engine: *Deflater
+
+    fn init(self, agreed: Deflate) {
+        self.agreed = agreed
+        self.engine = nil
+    }
+
+    fn drop(self) {
+        if self.engine != nil { delete self.engine }
+    }
+
+    /// The payload of the compressed form of `data`, or None when it is to be sent as it is: it is short, or, without a
+    /// kept window, it would not get smaller. With a kept window what was compressed must be sent, since the peer's
+    /// window has to hold it too.
+    fn compress(self, data: *String) -> Option<String> {
+        local n = data.length()
+        if n == 0 || n < self.agreed.minSize { return Option.None }
+        if self.engine == nil {
+            local wanted = deflateSettings(Format.Raw, self.agreed.level)
+            wanted.windowBits = self.agreed.sendBits as u32
+            self.engine = new Deflater(wanted)
+        }
+        local out = String()
+        // With all the room there is, one call takes the whole input and flushes it.
+        local done = self.engine.write(data.asStr(), &out, UNLIMITED, Flush.Sync)
+        out.len -= TAIL.len
+        out.ptr[out.len] = 0
+        if !self.agreed.sendTakeover {
+            self.engine.reset()
+            if out.length() >= n { return Option.None }
+        }
+        return Option.Some(out)
+    }
 }
 
-/// Decompresses the messages of the peer, in their order.
-export class Inflater {
+/// Decompresses the messages of the peer, in their order. Of each one: `start`, the payload appended to `pending` as it
+/// comes and `read` until it gives 0, then `finishInput`, `read` again until 0, and `end`.
+export class Decompressor {
     takeover: bool          // the peer's messages refer back into earlier ones
-    window: String          // the last bytes of them, then
-    input: String           // reused
+    bits: u8                // the window the peer may use
+    engine: *Inflater       // made for the first compressed message
+    pending: String         // compressed bytes of the message, taken up to `at`
+    at: usize
+    limit: usize            // the most the message may decompress to
+    made: usize             // how much it has so far
 
-    fn init(self) {
-        self.takeover = false
-        self.window = String()
-        self.input = String()
+    fn init(self, takeover: bool, bits: u8) {
+        self.takeover = takeover
+        self.bits = bits
+        self.engine = nil
+        self.pending = String()
+        self.at = 0
+        self.limit = 0
+        self.made = 0
     }
 
-    /// The message whose compressed payload is `payload`; `TooBig` when it would be over `limit` bytes.
-    fn inflate(self, payload: *String, limit: usize) -> Result<String, WsError> {
-        local input = &self.input
-        input.clear()
-        local history = self.window.length()
-        if history > 0 {
-            input.push(0)           // a stored block that is not the last one
-            input.push((history & 0xff) as u8)
-            input.push((history >> 8) as u8)
-            input.push((~history & 0xff) as u8)
-            input.push(((~history >> 8) & 0xff) as u8)
-            input.append(&self.window)
+    fn drop(self) {
+        if self.engine != nil { delete self.engine }
+    }
+
+    /// A new message that may decompress to `limit` bytes.
+    fn start(self, limit: u64) {
+        if self.engine == nil {
+            local wanted = inflateSettings(Format.Raw)
+            wanted.windowBits = self.bits as u32
+            self.engine = new Inflater(wanted)
         }
-        input.append(payload)
-        // The four bytes the sender took away (section 7.2.2), then an empty final block that ends the stream.
-        input.append("\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+        self.pending.clear()
+        self.at = 0
+        self.limit = limit > UNLIMITED as u64 ? UNLIMITED : limit as usize
+        self.made = 0
+        self.engine.setLimit(self.limit)
+    }
+
+    /// The payload is complete: puts back what the sender took off.
+    fn finishInput(self) {
+        self.pending.append(TAIL)
+    }
+
+    /// Appends at most `max` bytes of the message to `out`; 0 when all that is in `pending` was used and nothing more is
+    /// waiting. `TooBig` when the message passes its limit.
+    fn read(self, out: *String, max: usize) -> Result<usize, WsError> {
+        local start = out.length()
+        while out.length() - start < max {
+            local room = max - (out.length() - start)
+            local got = self.engine.read(self.pending.asStr()[self.at..self.pending.length()], out, room)
+            if got.isErr() {
+                if got.unwrapErr() == DecodeError.Limit {
+                    return Result.Err(tooBig("the message decompresses beyond the limit"))
+                }
+                return Result.Err(WsError.Compression)
+            }
+            local step = got.unwrap()
+            self.at += step.used
+            self.made += step.made
+            if step.status == Status.NeedInput { break }
+            // A final block ends the sender's stream, not its message or its window (section 7.2.3.4).
+            if step.status == Status.Done {
+                self.engine.resetKeepWindow()
+                self.engine.setLimit(self.limit - self.made)
+                if self.at == self.pending.length() { break }
+            }
+        }
+        if self.at == self.pending.length() {
+            self.pending.clear()
+            self.at = 0
+        }
+        return Result.Ok(out.length() - start)
+    }
+
+    /// Checks that the message ended where a sync flush ends, and forgets the window when it is not kept.
+    fn end(self) -> Result<bool, WsError> {
+        if !self.engine.isAtBlockStart() { return Result.Err(WsError.Compression) }
+        if !self.takeover { self.engine.reset() }
+        if self.pending.cap > KEPT { self.pending = String() }
+        return Result.Ok(true)
+    }
+
+    /// The message whose whole compressed payload is `payload`.
+    fn whole(self, payload: *String, limit: usize) -> Result<String, WsError> {
+        self.start(limit as u64)
+        self.pending.append(payload)
+        self.finishInput()
         local out = String()
-        local end: usize = 0
-        // A limit near the top of the range must not wrap when the history is added.
-        local most = limit > MOST - history ? MOST : history + limit
-        local status = inflateAt(input, 0, &out, most, &end)
-        // The buffer of a large message is not kept for the life of the connection.
-        if input.cap > KEPT { self.input = String() }
-        if status == STATUS_LIMIT { return Result.Err(tooBig("the message decompresses beyond the limit")) }
-        if status != STATUS_OK { return Result.Err(WsError.Compression) }
-        if history == 0 {
-            self.remember(&out)
-            return Result.Ok(out)
-        }
-        local message = out.slice(history, out.length() - history)
-        self.remember(&out)
-        return Result.Ok(message)
-    }
-
-    fn remember(self, out: *String) {
-        if !self.takeover { return }
-        local keep = out.length() < WINDOW ? out.length() : WINDOW
-        self.window.clear()
-        self.window.append(out.asStr()[out.length() - keep..out.length()])
+        while self.read(&out, UNLIMITED)? > 0 { }
+        self.end()?
+        return Result.Ok(out)
     }
 }
 
 #if test
-fn agreed() -> Deflate { return Deflate { receiveTakeover: false, send: true, sendBits: 15, level: 6, minSize: 0 } }
+from "std/collections/vec" import Vec
+
+fn agreed(takeover: bool) -> Deflate {
+    return Deflate { receiveTakeover: takeover, receiveBits: 15, sendTakeover: takeover, sendBits: 15, level: 6, minSize: 0 }
+}
 
 fn text(n: usize) -> String {
     local out = String()
     for i in 0..n { out.push(b'a' + ((i * 7 + i / 11) % 26) as u8) }
+    return out
+}
+
+/// `n` bytes that do not repeat.
+fn noise(n: usize) -> String {
+    local out = String()
+    local seed: u64 = 0x2545f4914f6cdd1d
+    for i in 0..n {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        out.push((seed & 0xff) as u8)
+    }
     return out
 }
 
@@ -106,95 +188,145 @@ fn isTooBig(e: WsError) -> bool {
     }
 }
 
-// The messages of section 7.2.3 of the RFC.
+// The messages of section 7.2.3 of the RFC: fixed, stored, final and two blocks.
 @test fn theExamplesOfTheRfcDecompress() {
-    local inflater = Inflater()
-    local one = String("\xf2\x48\xcd\xc9\xc9\x07\x00")
-    assert!(inflater.inflate(&one, 100).unwrap().equals("Hello"))
-    local stored = String("\x00\x05\x00\xfa\xff\x48\x65\x6c\x6c\x6f\x00")
-    assert!(inflater.inflate(&stored, 100).unwrap().equals("Hello"))
-    local final = String("\xf3\x48\xcd\xc9\xc9\x07\x00\x00")
-    assert!(inflater.inflate(&final, 100).unwrap().equals("Hello"))
-    local two = String("\xf2\x48\x05\x00\x00\x00\xff\xff\xca\xc9\xc9\x07\x00")
-    assert!(inflater.inflate(&two, 100).unwrap().equals("Hello"))
-}
-
-@test fn aPeerThatKeepsItsWindowIsUnderstood() {
-    local inflater = Inflater()
-    inflater.takeover = true
-    local first = String("\xf2\x48\xcd\xc9\xc9\x07\x00")
-    assert!(inflater.inflate(&first, 100).unwrap().equals("Hello"))
-    local again = String("\xf2\x00\x11\x00\x00")        // the second "Hello" of section 7.2.3.2
-    assert!(inflater.inflate(&again, 100).unwrap().equals("Hello"))
-    assert!(inflater.window.equals("HelloHello"))
-    local fresh = Inflater()
-    assert!(fresh.inflate(&again, 100).isErr())
-}
-
-@test fn theWindowStaysAtItsSize() {
-    local inflater = Inflater()
-    inflater.takeover = true
-    local want = agreed()
-    local big = text(50000)
-    local packed = compressMessage(&want, &big).unwrap()
-    for i in 0..3 { assert!(inflater.inflate(&packed, 50000).unwrap().equals(&big)) }
-    assert!(inflater.window.length() == WINDOW)
-}
-
-@test fn whatIsCompressedComesBack() {
-    local want = agreed()
-    local inflater = Inflater()
-    local lengths: [usize; 4] = [32, 1000, 32768, 200000]
-    for n in lengths {
-        local message = text(*n)
-        local packed = compressMessage(&want, &message).unwrap()
-        assert!(packed.length() < *n)
-        assert!(inflater.inflate(&packed, *n).unwrap().equals(&message))
+    local peer = Decompressor(false, 15)
+    local forms: [str; 4] = [
+        "\xf2\x48\xcd\xc9\xc9\x07\x00", "\x00\x05\x00\xfa\xff\x48\x65\x6c\x6c\x6f\x00", "\xf3\x48\xcd\xc9\xc9\x07\x00\x00",
+        "\xf2\x48\x05\x00\x00\x00\xff\xff\xca\xc9\xc9\x07\x00",
+    ]
+    for form in forms {
+        local payload = String(*form)
+        assert!(peer.whole(&payload, 100).unwrap().equals("Hello"))
     }
 }
 
+@test fn aPeerThatKeepsItsWindowIsUnderstood() {
+    local peer = Decompressor(true, 15)
+    local first = String("\xf2\x48\xcd\xc9\xc9\x07\x00")
+    local again = String("\xf2\x00\x11\x00\x00")        // the second "Hello" of section 7.2.3.2
+    assert!(peer.whole(&first, 100).unwrap().equals("Hello"))
+    assert!(peer.whole(&again, 100).unwrap().equals("Hello"))
+    local fresh = Decompressor(false, 15)
+    assert!(fresh.whole(&again, 100).isErr())
+    local forgetful = Decompressor(false, 15)
+    assert!(forgetful.whole(&first, 100).isOk() && forgetful.whole(&again, 100).isErr())
+}
+
+@test fn theWindowIsKeptAfterAFinalBlock() {
+    local peer = Decompressor(true, 15)
+    local first = String("\xf3\x48\xcd\xc9\xc9\x07\x00\x00")    // a final block
+    local again = String("\xf2\x00\x11\x00\x00")
+    assert!(peer.whole(&first, 100).unwrap().equals("Hello"))
+    assert!(peer.whole(&again, 100).unwrap().equals("Hello"))
+}
+
+@test fn aMessageKeptInTheWindowGetsShorter() {
+    local ours = Compressor(agreed(true))
+    local peer = Decompressor(true, 15)
+    local message = noise(1000)
+    local first = ours.compress(&message).unwrap()
+    local second = ours.compress(&message).unwrap()
+    assert!(first.length() > 900 && second.length() < 40)
+    assert!(peer.whole(&first, 1000).unwrap().equals(&message))
+    assert!(peer.whole(&second, 1000).unwrap().equals(&message))
+}
+
+@test fn withoutAKeptWindowEveryMessageStandsAlone() {
+    local ours = Compressor(agreed(false))
+    local message = text(1000)
+    local first = ours.compress(&message).unwrap()
+    local second = ours.compress(&message).unwrap()
+    assert!(second.equals(&first))
+    local peer = Decompressor(false, 15)
+    assert!(peer.whole(&second, 1000).unwrap().equals(&message))
+}
+
+@test fn aSmallWindowIsKeptToByBothSides() {
+    local small = agreed(true)
+    small.sendBits = 9
+    local ours = Compressor(small)
+    local peer = Decompressor(true, 9)          // refuses a distance beyond 512
+    local message = text(20000)
+    for i in 0..3 {
+        local packed = ours.compress(&message).unwrap()
+        assert!(peer.whole(&packed, 20000).unwrap().equals(&message))
+    }
+    local wide = Compressor(agreed(false))
+    local repeated = noise(3000)
+    repeated.append(&repeated.clone())
+    local packed = wide.compress(&repeated).unwrap()
+    local strict = Decompressor(false, 9)
+    assert!(strict.whole(&packed, 6000).isErr())
+}
+
 @test fn whatDoesNotCompressIsSentAsItIs() {
-    local want = agreed()
+    local wanted = agreed(false)
+    wanted.minSize = 100
+    local ours = Compressor(wanted)
     local empty = String()
-    local pair = String("ab")
-    assert!(compressMessage(&want, &empty).isNone())
-    assert!(compressMessage(&want, &pair).isNone())
-    want.minSize = 100
     local short = text(99)
-    assert!(compressMessage(&want, &short).isNone())
-    want.sendBits = 9
-    local wide = text(513)
-    assert!(compressMessage(&want, &wide).isNone())
-    local fits = text(512)
-    assert!(compressMessage(&want, &fits).isSome())
-    want.send = false
-    assert!(compressMessage(&want, &fits).isNone())
+    assert!(ours.compress(&empty).isNone() && ours.compress(&short).isNone() && ours.engine == nil)
+    local dense = String("\x00\x17\x2e\x45\x5c\x73\x8a\xa1\xb8\xcf\xe6\xfd")
+    local plain = Compressor(agreed(false))
+    assert!(plain.compress(&dense).isNone())
+    local kept = Compressor(agreed(true))
+    assert!(kept.compress(&dense).isSome())     // it is in the window now, so the peer must get it
 }
 
-@test fn aDecompressionBombStopsAtTheLimit() {
-    local want = agreed()
+@test fn piecesGiveTheSameMessage() {
+    local ours = Compressor(agreed(true))
+    local peer = Decompressor(true, 15)
+    local message = text(5000)
+    for step in [1 as usize, 7, 300] {
+        local packed = ours.compress(&message).unwrap()
+        peer.start(5000)
+        local out = String()
+        local at: usize = 0
+        while at < packed.length() {
+            local n = packed.length() - at < *step ? packed.length() - at : *step
+            peer.pending.append(packed.asStr()[at..at + n])
+            at += n
+            while peer.read(&out, *step).unwrap() > 0 { }
+        }
+        peer.finishInput()
+        while peer.read(&out, *step).unwrap() > 0 { }
+        assert!(peer.end().isOk() && out.equals(&message))
+    }
+}
+
+@test fn theLimitIsExactAndABombStopsThere() {
+    local ours = Compressor(agreed(false))
     local zeros = String(4000000 as usize, 0 as u8)
-    local packed = compressMessage(&want, &zeros).unwrap()
+    local packed = ours.compress(&zeros).unwrap()
     assert!(packed.length() < 20000)
-    local inflater = Inflater()
-    local got = inflater.inflate(&packed, 65536)
-    assert!(got.isErr() && isTooBig(got.unwrapErr()))
-    assert!(inflater.inflate(&packed, 4000000).unwrap().length() == 4000000)
+    local peer = Decompressor(false, 15)
+    local over = peer.whole(&packed, 3999999)
+    assert!(over.isErr() && isTooBig(over.unwrapErr()))
+    local fresh = Decompressor(false, 15)
+    assert!(fresh.whole(&packed, 4000000).unwrap().length() == 4000000)
+    // A final block does not start the count again.
+    local two = String("\xf3\x48\xcd\xc9\xc9\x07\x00\xf3\x48\xcd\xc9\xc9\x07\x00\x00")
+    assert!(fresh.whole(&two, 10).unwrap().equals("HelloHello"))
+    local third = Decompressor(false, 15)
+    local passed = third.whole(&two, 9)
+    assert!(passed.isErr() && isTooBig(passed.unwrapErr()))
 }
 
-@test fn badDataIsRefused() {
-    local inflater = Inflater()
-    local reserved = String("\x06\x00")              // block type 3
-    local got = inflater.inflate(&reserved, 100)
-    assert!(got.isErr() && isCompression(got.unwrapErr()))
-    local farBack = String("\xf2\x00\x11\x00\x00")   // a distance before the start
-    assert!(inflater.inflate(&farBack, 100).isErr())
+@test fn badAndCutDataIsRefused() {
+    // Block type 3, a distance before the start, no payload at all, a stored block that lacks more than what is put back.
+    local forms: [str; 4] = ["\x06\x00", "\xf2\x00\x11\x00\x00", "", "\x00\x09\x00\xf6\xff\x48"]
+    for form in forms {
+        local payload = String(*form)
+        local peer = Decompressor(false, 15)
+        local got = peer.whole(&payload, 100)
+        assert!(got.isErr() && isCompression(got.unwrapErr()))
+    }
 }
 
 @test fn randomBytesNeverCrashTheDecompressor() {
-    local inflater = Inflater()
-    inflater.takeover = true
     local seed: u64 = 0x9e3779b97f4a7c15
+    local peer = Decompressor(true, 15)
     for round in 0..3000 {
         local data = String()
         local n = (round % 64) as usize
@@ -204,8 +336,12 @@ fn isTooBig(e: WsError) -> bool {
             seed ^= seed << 17
             data.push((seed & 0xff) as u8)
         }
-        local got = inflater.inflate(&data, 4096)
-        if got.isOk() { assert!(got.unwrap().length() <= 4096) }
+        local got = peer.whole(&data, 4096)
+        if got.isOk() {
+            assert!(got.unwrap().length() <= 4096)
+        } else {
+            peer = Decompressor(true, 15)       // a failed connection is not used again
+        }
     }
 }
 #endif

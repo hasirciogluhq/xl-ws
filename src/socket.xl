@@ -10,7 +10,7 @@ from "frame" import FrameHead, isControl, OP_CONTINUATION, OP_TEXT, OP_BINARY, O
 from "close" import CloseFrame, readClose, writeClose
 from "utf8" import Utf8Check, isUtf8
 from "extensions" import Deflate
-from "deflate" import Inflater, compressMessage
+from "deflate" import Compressor, Decompressor
 from "reader" import Inbound
 from "writer" import Outbound
 
@@ -27,13 +27,14 @@ export enum Kind: u8 {
     Binary
 }
 
-/// The limits of what the peer may send. `settings()` gives the defaults.
+/// The limits of what the peer may send. `settings()` gives the defaults. For a compressed message a limit holds before
+/// and after decompression.
 export struct Settings {
-    /// A message that is received whole, or that is compressed, after decompression too.
+    /// A message that is received whole.
     maxMessage: usize
     /// The payload of one frame.
     maxFrame: usize
-    /// A message that is read in pieces and is not compressed.
+    /// A message that is read in pieces.
     maxStreamed: u64
 }
 
@@ -86,7 +87,8 @@ export class WebSocket {
     limits: Settings
     role: Role
     deflate: Option<Deflate>
-    inflater: Inflater
+    compressor: Compressor          // used only when permessage-deflate was agreed
+    decompressor: Decompressor
     reader: Inbound
     writer: Outbound
     state: State
@@ -95,12 +97,11 @@ export class WebSocket {
     // The message that is being received.
     active: bool
     streaming: bool             // the caller takes it in pieces
-    loaded: bool                // a compressed message of a streaming caller, decompressed into `buffer`
     kind: Kind
     compressed: bool
+    ended: bool                 // a compressed message of a streaming caller whose payload is all in the decompressor
     total: u64                  // payload bytes of its frames so far
     buffer: String
-    given: usize                // bytes of a loaded message that the caller already has
     check: Utf8Check
     // The data frame whose payload is being received.
     frameOpen: bool
@@ -115,11 +116,13 @@ export class WebSocket {
     fn init(self, stream: ByteStream, role: Role, limits: Settings, deflate: Option<Deflate>) {
         self.limits = limits
         self.role = role
-        self.inflater = Inflater()
+        local agreed = Deflate { receiveBits: 15, sendBits: 15 }
         switch deflate {
-            case Option.Some(agreed) { self.inflater.takeover = agreed.receiveTakeover }
+            case Option.Some(d) { agreed = d }
             case Option.None { }
         }
+        self.compressor = Compressor(agreed)
+        self.decompressor = Decompressor(agreed.receiveTakeover, agreed.receiveBits)
         self.deflate = deflate
         self.reader = Inbound(stream)
         self.writer = Outbound(stream, role == Role.Client)
@@ -128,12 +131,11 @@ export class WebSocket {
         self.frames = 0
         self.active = false
         self.streaming = false
-        self.loaded = false
         self.kind = Kind.Binary
         self.compressed = false
+        self.ended = false
         self.total = 0
         self.buffer = String()
-        self.given = 0
         self.check = Utf8Check { }
         self.frameOpen = false
         self.frame = FrameHead { }
@@ -189,8 +191,7 @@ export class WebSocket {
     /// over; `Closed` when the peer closed instead, and `peerClose` says why.
     fn nextMessage(self) -> Result<Kind, WsError> {
         if self.isClosed() { return Result.Err(WsError.Closed) }
-        local resumed = self.active && self.streaming && self.compressed && !self.loaded
-        if self.active && !resumed { return Result.Err(misuse("the last message is not read to its end")) }
+        if self.active { return Result.Err(misuse("the last message is not read to its end")) }
         self.streaming = true
         local got = self.start()
         if got.isErr() { return Result.Err(self.fail(got.unwrapErr())) }
@@ -204,7 +205,7 @@ export class WebSocket {
                 case Option.None { }
             }
         }
-        if self.compressed { self.load()? }
+        if self.compressed { self.decompressor.start(self.limits.maxStreamed) }
         return Result.Ok(self.kind)
     }
 
@@ -216,49 +217,55 @@ export class WebSocket {
         }
     }
 
-    /// Receives all frames of the compressed message under way and decompresses it: std has no inflater that takes a
-    /// stream in pieces.
-    fn load(self) -> Result<bool, WsError> {
-        while true {
-            if self.frameOpen {
-                while self.left > 0 { self.pull(&self.buffer, CHUNK)? }
-                self.frameOpen = false
-                if self.frame.fin { break }
-            }
-            switch self.step()? {
-                case Option.Some(message) { self.passOver(message)? }
-                case Option.None { }
-            }
-        }
-        local message = self.inflater.inflate(&self.buffer, self.limits.maxMessage)?
-        if self.kind == Kind.Text && !isUtf8(&message) { return Result.Err(WsError.InvalidUtf8) }
-        self.buffer = message
-        self.given = 0
-        self.loaded = true
-        return Result.Ok(true)
-    }
-
     /// Appends at least one and at most `max` bytes of the message to `out`; 0 when it was read whole. A piece of a text
     /// message may end inside a character; the text is checked as it comes, and its end by the call that returns 0.
     fn read(self, out: *String, max: usize) -> Result<usize, WsError> {
         if self.isClosed() { return Result.Err(WsError.Closed) }
         if !self.active || !self.streaming { return Result.Ok(0) }
         if max == 0 { return Result.Err(misuse("a read of no bytes")) }
-        if self.compressed && !self.loaded { return Result.Err(misuse("nextMessage did not finish")) }
-        local got = self.piece(out, max)
+        local got = self.compressed ? self.inflated(out, max) : self.piece(out, max)
         if got.isErr() { return Result.Err(self.fail(got.unwrapErr())) }
         return got
     }
 
-    fn piece(self, out: *String, max: usize) -> Result<usize, WsError> {
-        if self.loaded {
-            local rest = self.buffer.length() - self.given
-            local n = rest < max ? rest : max
-            out.append(self.buffer.asStr()[self.given..self.given + n])
-            self.given += n
-            if n == 0 { self.done() }
-            return Result.Ok(n)
+    /// `read` of a compressed message: payload goes to the decompressor as its output is taken.
+    fn inflated(self, out: *String, max: usize) -> Result<usize, WsError> {
+        while true {
+            local start = out.length()
+            local n = self.decompressor.read(out, max)?
+            if n > 0 {
+                if self.kind == Kind.Text && !self.check.feed((out.ptr as usize + start) as *u8, n) {
+                    return Result.Err(WsError.InvalidUtf8)
+                }
+                return Result.Ok(n)
+            }
+            if self.ended {
+                self.decompressor.end()?
+                if self.kind == Kind.Text && !self.check.complete() { return Result.Err(WsError.InvalidUtf8) }
+                self.done()
+                return Result.Ok(0)
+            }
+            if self.frameOpen {
+                if self.left > 0 {
+                    self.pull(&self.decompressor.pending, CHUNK)?
+                    continue
+                }
+                self.frameOpen = false
+                if self.frame.fin {
+                    self.decompressor.finishInput()
+                    self.ended = true
+                    continue
+                }
+            }
+            switch self.step()? {
+                case Option.Some(message) { self.passOver(message)? }
+                case Option.None { }
+            }
         }
+        return Result.Err(WsError.Closed)
+    }
+
+    fn piece(self, out: *String, max: usize) -> Result<usize, WsError> {
         while true {
             if self.frameOpen {
                 if self.left > 0 { return self.pull(out, max) }
@@ -279,7 +286,6 @@ export class WebSocket {
 
     fn done(self) {
         self.active = false
-        self.loaded = false
         self.buffer = String()
     }
 
@@ -288,7 +294,7 @@ export class WebSocket {
         self.active = false
         local message = String()
         if self.compressed {
-            message = self.inflater.inflate(&self.buffer, self.limits.maxMessage)?
+            message = self.decompressor.whole(&self.buffer, self.limits.maxMessage)?
             self.buffer = String()
             if self.kind == Kind.Text && !isUtf8(&message) { return Result.Err(WsError.InvalidUtf8) }
         } else {
@@ -332,7 +338,7 @@ export class WebSocket {
         } else {
             if self.active { return Result.Err(protocolError("a new message inside a fragmented one")) }
             self.active = true
-            self.loaded = false
+            self.ended = false
             self.kind = head.opcode == OP_TEXT ? Kind.Text : Kind.Binary
             self.compressed = head.rsv1
             self.total = 0
@@ -341,7 +347,7 @@ export class WebSocket {
         }
         // The limits are checked before a byte of the payload is read, and by subtraction, which cannot overflow.
         if head.length > self.limits.maxFrame as u64 { return Result.Err(tooBig("a frame over the limit")) }
-        local limit = self.streaming && !self.compressed ? self.limits.maxStreamed : self.limits.maxMessage as u64
+        local limit = self.streaming ? self.limits.maxStreamed : self.limits.maxMessage as u64
         if head.length > limit - self.total { return Result.Err(tooBig("a message over the limit")) }
         self.total += head.length
         self.frame = head
@@ -420,14 +426,11 @@ export class WebSocket {
     fn sendMessage(self, opcode: u8, data: *String) -> Result<bool, WsError> {
         if !self.isOpen() { return Result.Err(WsError.Closed) }
         if self.sending { return Result.Err(misuse("a message is being sent in parts")) }
-        switch self.deflate {
-            case Option.Some(agreed) {
-                switch compressMessage(&agreed, data) {
-                    case Option.Some(packed) { return self.sendFrame(opcode, true, true, packed.asStr()) }
-                    case Option.None { }
-                }
+        if self.deflate.isSome() {
+            switch self.compressor.compress(data) {
+                case Option.Some(packed) { return self.sendFrame(opcode, true, true, packed.asStr()) }
+                case Option.None { }
             }
-            case Option.None { }
         }
         return self.sendFrame(opcode, true, false, data.asStr())
     }
@@ -992,7 +995,8 @@ fn failsWith(wire: *String, code: u16) -> bool {
 }
 
 fn agreed(takeover: bool) -> Option<Deflate> {
-    return Option.Some(Deflate { receiveTakeover: takeover, send: true, sendBits: 15, level: 6, minSize: 0 })
+    return Option.Some(Deflate { receiveTakeover: takeover, receiveBits: 15, sendTakeover: takeover, sendBits: 15, level: 6,
+        minSize: 0 })
 }
 
 @test fn compressedMessagesGoBothWays() {
@@ -1045,6 +1049,77 @@ fn agreed(takeover: bool) -> Option<Deflate> {
     local fake = FakeStream(wire.asStr())
     local socket = WebSocket(fake, Role.Server, settings(), agreed(false))
     assert!(socket.receive().isErr() && closeSent(&fake.output) == 1002)
+}
+
+@test fn aCompressedMessageIsStreamedWithItsOwnLimit() {
+    local out = FakeStream("")
+    local client = WebSocket(out, Role.Client, settings(), agreed(true))
+    local text = String()
+    for i in 0..30000 { fmtAppend(&text, "line {} ö\n", i as u32) }
+    assert!(client.sendText(&text).isOk())
+    assert!(client.sendText(&text).isOk())
+    local wire = out.sent()
+    local input = FakeStream(wire.asStr())
+    input.step = 1000
+    local limits = settings()
+    limits.maxMessage = 200000          // the text is larger: only the limit of a streamed message counts
+    local server = WebSocket(input, Role.Server, limits, agreed(true))
+    for i in 0..2 {
+        assert!(server.nextMessage().unwrap() == Kind.Text)
+        local all = String()
+        while true {
+            local before = all.length()
+            local n = server.read(&all, 1001).unwrap()
+            if n == 0 { break }
+            assert!(n <= 1001 && all.length() == before + n)
+            assert!(server.decompressor.pending.length() <= CHUNK + 4)
+        }
+        assert!(all.equals(&text))
+    }
+    limits.maxStreamed = 100000
+    local again = FakeStream(wire.asStr())
+    local strict = WebSocket(again, Role.Server, limits, agreed(true))
+    assert!(strict.nextMessage().isOk())
+    local part = String()
+    while true {
+        local got = strict.read(&part, 4096)
+        if got.isErr() { break }
+        assert!(got.unwrap() > 0)
+    }
+    assert!(part.length() == 100000 && closeSent(&again.output) == 1009)
+}
+
+@test fn aFailedReadOfACompressedMessageLosesNothing() {
+    local out = FakeStream("")
+    local client = WebSocket(out, Role.Client, settings(), agreed(false))
+    local text = String()
+    for i in 0..300 { fmtAppend(&text, "{} ", i as u32) }
+    assert!(client.sendText(&text).isOk())
+    local wire = out.sent()
+    // The stream times out after each byte.
+    local input = FakeStream("")
+    input.failWith = -110
+    local server = WebSocket(input, Role.Server, settings(), agreed(false))
+    local all = String()
+    local at: usize = 0
+    local started = false
+    while true {
+        local failed = false
+        if !started {
+            started = server.nextMessage().isOk()
+            failed = !started
+        } else {
+            local got = server.read(&all, 100)
+            failed = got.isErr()
+            if !failed && got.unwrap() == 0 { break }
+        }
+        if !failed { continue }
+        assert!(!server.isClosed() && at < wire.length())
+        local next = String(wire.asStr()[at..at + 1])
+        input.feed(&next)
+        at++
+    }
+    assert!(all.equals(&text))
 }
 
 @test fn aDecompressionBombClosesWithTooBig() {

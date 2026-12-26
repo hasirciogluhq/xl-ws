@@ -10,7 +10,7 @@ WebSocket (RFC 6455) for [xlang](https://github.com/hasirciogluhq/xlang), client
 
 ```toml
 [dependencies]
-"github.com/hasirciogluhq/xl-ws" = "v0.1.0"
+"github.com/hasirciogluhq/xl-ws" = "v0.2.0"
 ```
 
 ## Server
@@ -76,7 +76,7 @@ For another HTTP version the handshake rules are public and take plain values: `
 ## Limits and errors
 
 `settings()` gives `maxMessage` 16 MiB, `maxFrame` 16 MiB and `maxStreamed` 1 GiB (for messages read with
-`nextMessage` and `read`). A compressed message is always held whole, so `maxMessage` bounds it.
+`nextMessage` and `read`). For a compressed message the limit holds before and after decompression.
 
 After a protocol error the close frame is sent and the socket is closed. A `WsError.Io` from a read, such as a timeout,
 loses nothing: call again. A failed write ends the connection.
@@ -89,8 +89,10 @@ that never answers. Then close your stream.
 
 ## Compression
 
-Off by default. Set `options.compression = Option.Some(compression())` on either side. What is received may use a shared
-window; what is sent never does, and it is compressed only when the agreed parameters allow that.
+Off by default. Set `options.compression = Option.Some(compression())` on either side. Messages share a window in both
+directions unless `noContextTakeover` is set or the peer asks for it. A connection that has compressed a message keeps
+about 400 KiB for it, and one that has received a compressed message about 40 KiB. The codec is
+[xl-compress](https://github.com/hasirciogluhq/xl-compress).
 
 ## Modules
 

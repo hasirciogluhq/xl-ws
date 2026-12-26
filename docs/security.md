@@ -28,10 +28,10 @@ read the advisory itself before relying on a detail.
 
 | Attack or advisory | Applies | Defence | Test |
 |---|---|---|---|
-| Decompression bomb (CVE-2026-54464, CVE-2026-140011, websocket-driver; GO-2026-7150, gobwas) | when negotiated | `maxMessage` bounds the output of the inflater | `deflate.xl: aDecompressionBombStopsAtTheLimit`; `socket.xl: aDecompressionBombClosesWithTooBig` |
+| Decompression bomb (CVE-2026-54464, CVE-2026-140011, websocket-driver; GO-2026-7150, gobwas) | when negotiated | `maxMessage`, or `maxStreamed` for a message read in pieces, bounds the output of the inflater | `deflate.xl: theLimitIsExactAndABombStopsThere`; `socket.xl: aDecompressionBombClosesWithTooBig`, `aCompressedMessageIsStreamedWithItsOwnLimit` |
 | Limit checked on the compressed size only (CVE-2016-10544, uWebSockets) | when negotiated | The limit applies to the compressed and to the decompressed size | same as above |
-| Corrupt compressed data | when negotiated | Error and close, never a panic | `deflate.xl: badDataIsRefused`, `randomBytesNeverCrashTheDecompressor` |
-| Compression of secrets next to attacker data (CRIME-like, RFC 7692 section 8) | when negotiated | Off by default; a sent message never shares a window with an earlier one | `socket.xl: compressedMessagesGoBothWays` covers the exchange; the leak itself is the caller's to judge |
+| Corrupt or cut compressed data | when negotiated | Error and close 1007, never a panic | `deflate.xl: badAndCutDataIsRefused`, `randomBytesNeverCrashTheDecompressor`; `socket.xl: brokenCompressedDataAndCompressedBadTextClose` |
+| Compression of secrets next to attacker data (CRIME-like, RFC 7692 section 8) | when negotiated | Off by default. Once on, messages share a window unless `noContextTakeover` is set | `deflate.xl: withoutAKeptWindowEveryMessageStandsAlone` proves the setting; the leak itself is the caller's to judge |
 
 ## Handshake
 
