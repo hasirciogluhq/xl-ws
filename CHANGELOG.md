@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-ws/compare/v0.1.0...v0.2.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* compress with xl-compress, keeping windows between messages and streaming compressed reads
+
+### Features
+
+* compress with xl-compress, keeping windows between messages and streaming compressed reads ([a82a1a7](https://github.com/hasirciogluhq/xl-ws/commit/a82a1a75bc54e10c33e75d090085ef56fda25f1e))
+
 ## 0.1.0 (2026-12-26)
 
 
