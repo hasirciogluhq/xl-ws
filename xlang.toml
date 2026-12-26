@@ -1,0 +1,4 @@
+[package]
+name = "xl-ws"
+description = "WebSocket (RFC 6455, permessage-deflate) client and server over any byte stream"
+root = "src"
