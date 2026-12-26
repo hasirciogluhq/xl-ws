@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-ws/compare/v0.2.0...v0.3.0) (2026-12-26)
+
+
+### Features
+
+* add receiving and helloOfConnect, on xl-http v0.5.0 ([f237975](https://github.com/hasirciogluhq/xl-ws/commit/f237975da6c029910182ed061c7c2944c82be95d))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-ws/compare/v0.1.0...v0.2.0) (2026-12-26)
 
 
