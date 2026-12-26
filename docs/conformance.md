@@ -41,8 +41,17 @@ Status of each part of the RFCs, with the test under `src/` that proves it. "par
 | Subject | Status | Test |
 |---|---|---|
 | Handshake rules without key and accept | done | `handshake.xl: anExtendedConnectNeedsNoKey`, `anExtendedConnectAnswerIsAnyTwoHundred` |
-| Wiring to HTTP/2 and HTTP/3 | not done: xl-http has no `:protocol` yet | none |
+| Wiring to HTTP/2 and HTTP/3 | not done and not tested against a real xl-http connection: xl-http 0.1.0 has HTTP/1.1 only | none |
 
 ## Autobahn test suite
 
-See the README for the last local run.
+Local run on macOS arm64, the suite in Docker (amd64 emulation), the echo adapters of `test/autobahn` built with `-O3`.
+It is not part of CI.
+
+| Side | Cases | Result |
+|---|---|---|
+| Server | 1 to 11 (301 cases) | 298 OK, 3 informational (7.1.6, 7.13.1, 7.13.2) |
+| Client | 1 to 11 (301 cases) | 298 OK, 3 informational (7.1.6, 7.13.1, 7.13.2) |
+| Server | 14 sampled cases of 12 and 13 (compression) | 14 OK |
+
+The rest of 12 and 13 was not run, and the client side ran no compression case.

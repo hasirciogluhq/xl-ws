@@ -118,6 +118,8 @@ docker run --rm -v "$PWD/config:/config" -v "$PWD/reports:/reports" crossbario/a
     wstest -m fuzzingclient -s /config/fuzzingclient.json
 ```
 
+The last results are in [docs/conformance.md](docs/conformance.md#autobahn-test-suite).
+
 ## License
 
 Apache 2.0, see [LICENSE](LICENSE).

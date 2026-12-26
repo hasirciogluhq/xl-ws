@@ -14,5 +14,5 @@ The module map, the API and how to run the tests are in `README.md`.
 
 ## Releases
 
-release-please makes them from the Conventional Commits on `main`. Before the first release the xl-http dependency in
-`xlang.toml` MUST name a release tag instead of a commit.
+release-please makes them from the Conventional Commits on `main`. Before a release the xl-http dependency in
+`xlang.toml` MUST name a release tag, not a commit.
