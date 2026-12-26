@@ -1,0 +1,321 @@
+// The handshake over the HTTP/1.1 connections of xl-http: the fields of its requests and responses, and the stream it hands
+// over after the 101. The rules are in `handshake`.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+import * as http from "github.com/hasirciogluhq/xl-http"
+from "error" import WsError, handshakeError, describe
+from "extensions" import Deflate
+from "handshake" import Carrier, Hello, hello, Welcome, Refusal, acceptHello, sameOrigin, ServerOptions, ClientOptions, Offer,
+    offer, Answer, answer, checkAnswer, newKey, Agreement
+from "socket" import WebSocket, Role, Settings
+
+/// The WebSocket that a handshake opened: the stream that is left of the HTTP connection and what was agreed. The stream
+/// borrows the raw stream of the HTTP connection, which must outlive it.
+export class Opened {
+    stream: http.Upgraded
+    role: Role
+    /// The chosen subprotocol, "" for none.
+    protocol: String
+    deflate: Option<Deflate>
+
+    fn init(self, stream: http.Upgraded, role: Role, agreed: *Agreement) {
+        self.stream = stream
+        self.role = role
+        self.protocol = agreed.protocol.clone()
+        self.deflate = agreed.deflate
+    }
+
+    /// The WebSocket over this stream, which must outlive it. It is made once.
+    fn socket(self, limits: Settings) -> WebSocket {
+        return WebSocket(self.stream, self.role, limits, self.deflate)
+    }
+}
+
+fn failure(e: http.HttpError) -> WsError {
+    switch e {
+        case http.HttpError.Io(code) { return WsError.Io(code) }
+        default { return WsError.Handshake(http.describe(&e)) }
+    }
+}
+
+/// The lines of a list field, joined with commas.
+fn joined(headers: *http.Headers, name: str) -> String {
+    local out = String()
+    for field in headers.items {
+        if !field.name.equalsIgnoreCase(name) { continue }
+        if out.length() > 0 { out.append(", ") }
+        out.append(&field.value)
+    }
+    return out
+}
+
+fn values(headers: *http.Headers, name: str) -> Vec<String> {
+    local out = Vec<String>()
+    for field in headers.items {
+        if field.name.equalsIgnoreCase(name) { out.push(field.value.clone()) }
+    }
+    return out
+}
+
+/// The WebSocket fields of a request of HTTP/1.1.
+export fn helloOf(request: *http.Request) -> Hello {
+    local out = hello(Carrier.Upgrade)
+    out.method.append(request.method.name())
+    out.upgrade = joined(&request.headers, "Upgrade")
+    out.connection = joined(&request.headers, "Connection")
+    out.host = request.authority.clone()
+    out.keys = values(&request.headers, "Sec-WebSocket-Key")
+    out.versions = values(&request.headers, "Sec-WebSocket-Version")
+    out.origins = values(&request.headers, "Origin")
+    out.protocols = joined(&request.headers, "Sec-WebSocket-Protocol")
+    out.extensions = joined(&request.headers, "Sec-WebSocket-Extensions")
+    return out
+}
+
+/// The 101 that answers a request which `acceptHello` took.
+export fn switchingResponse(welcome: *Welcome) -> http.Response {
+    local response = http.Response(101)
+    response.headers.add("Upgrade", "websocket")
+    response.headers.add("Connection", "Upgrade")
+    response.headers.add("Sec-WebSocket-Accept", &welcome.accept)
+    if welcome.agreed.protocol.length() > 0 { response.headers.add("Sec-WebSocket-Protocol", &welcome.agreed.protocol) }
+    if welcome.extensions.length() > 0 { response.headers.add("Sec-WebSocket-Extensions", &welcome.extensions) }
+    return response
+}
+
+/// The response that says why a request was not taken.
+export fn refusingResponse(refused: *Refusal) -> http.Response {
+    local response = http.Response(refused.status)
+    if refused.status == 426 { response.headers.add("Sec-WebSocket-Version", "13") }
+    return response
+}
+
+/// The server side: takes the request that `server` just gave from `readRequest`. A request that is no acceptable handshake
+/// is answered with its status and the error says why; the connection may then go on with other requests.
+export fn acceptUpgrade<F: fn(*Hello) -> bool>(server: *http.ServerConnection, request: *http.Request,
+    options: *ServerOptions, allowOrigin: F) -> Result<Opened, WsError> {
+    if !server.wantsUpgrade() { return Result.Err(handshakeError("the request asks for no upgrade")) }
+    local fields = helloOf(request)
+    switch acceptHello(&fields, options, allowOrigin) {
+        case Result.Err(refused) {
+            local response = refusingResponse(&refused)
+            local sent = server.respond(&response, "")
+            if sent.isErr() { return Result.Err(failure(sent.unwrapErr())) }
+            return Result.Err(WsError.Handshake(refused.reason.clone()))
+        }
+        case Result.Ok(welcome) {
+            local response = switchingResponse(&welcome)
+            local sent = server.respond(&response, "")
+            if sent.isErr() { return Result.Err(failure(sent.unwrapErr())) }
+            switch server.upgrade() {
+                case Option.Some(stream) { return Result.Ok(Opened(stream, Role.Server, &welcome.agreed)) }
+                case Option.None { return Result.Err(handshakeError("the connection did not switch")) }
+            }
+        }
+    }
+}
+
+/// `acceptUpgrade` that takes a request without `Origin` or with that of the request's own host.
+export fn acceptUpgrade(server: *http.ServerConnection, request: *http.Request,
+    options: *ServerOptions) -> Result<Opened, WsError> {
+    return acceptUpgrade(server, request, options, sameOrigin)
+}
+
+/// The request that asks for a WebSocket at `url`, with the key `key`.
+export fn upgradeRequest(url: *http.Url, key: *String, offered: *Offer) -> http.Request {
+    local request = http.Request.forUrl(http.Method.Get, url)
+    request.headers.add("Upgrade", "websocket")
+    request.headers.add("Connection", "Upgrade")
+    request.headers.add("Sec-WebSocket-Key", key)
+    request.headers.add("Sec-WebSocket-Version", "13")
+    if offered.protocols.length() > 0 { request.headers.add("Sec-WebSocket-Protocol", &offered.protocols) }
+    if offered.extensions.length() > 0 { request.headers.add("Sec-WebSocket-Extensions", &offered.extensions) }
+    if offered.origin.length() > 0 { request.headers.add("Origin", &offered.origin) }
+    return request
+}
+
+/// The WebSocket fields of a response of HTTP/1.1.
+export fn answerOf(response: *http.Response) -> Answer {
+    local out = answer(Carrier.Upgrade, response.status)
+    out.upgrade = joined(&response.headers, "Upgrade")
+    out.connection = joined(&response.headers, "Connection")
+    out.accepts = values(&response.headers, "Sec-WebSocket-Accept")
+    out.protocols = values(&response.headers, "Sec-WebSocket-Protocol")
+    out.extensions = joined(&response.headers, "Sec-WebSocket-Extensions")
+    return out
+}
+
+/// The client side: asks over `client` for a WebSocket at `url` and checks the answer. On failure the connection is not
+/// used again.
+export fn connectUpgrade(client: *http.ClientConnection, url: *http.Url,
+    options: *ClientOptions) -> Result<Opened, WsError> {
+    local offered = offer(options)?
+    local key = newKey()
+    local request = upgradeRequest(url, &key, &offered)
+    local sent = client.send(&request, "")
+    if sent.isErr() { return Result.Err(failure(sent.unwrapErr())) }
+    local response = sent.unwrap()
+    local got = answerOf(&response)
+    local agreed = checkAnswer(&got, &key, options)?
+    switch client.upgrade() {
+        case Option.Some(stream) { return Result.Ok(Opened(stream, Role.Client, &agreed)) }
+        case Option.None { return Result.Err(handshakeError("the connection did not switch")) }
+    }
+}
+
+#if test
+from "std/str/fmtspec" import format
+from "fake" import FakeStream
+from "handshake" import serverOptions, clientOptions, acceptKey
+from "extensions" import compression
+from "socket" import Message, settings
+
+define HEAD = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+define KEY = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+
+/// What a server answers to `input`, and whether it opened a WebSocket.
+fn serve(input: str, written: *String) -> bool {
+    local fake = FakeStream(input)
+    local server = http.ServerConnection(fake)
+    server.sendDate = false
+    local request = server.readRequest().unwrap().unwrap()
+    local options = serverOptions()
+    options.protocols.push(String("chat"))
+    local got = acceptUpgrade(&server, &request, &options)
+    written.append(&fake.output)
+    return got.isOk()
+}
+
+@test fn theServerAnswersTheHandshakeOfTheRfc() {
+    local written = String()
+    local input = format("{}{}Sec-WebSocket-Protocol: chat, superchat\r\nOrigin: http://server.example.com\r\n\r\n", HEAD, KEY)
+    assert!(serve(input.asStr(), &written))
+    assert!(written.startsWith("HTTP/1.1 101 "))
+    assert!(written.contains("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"))
+    assert!(written.contains("\r\nSec-WebSocket-Protocol: chat\r\n") && written.contains("\r\nUpgrade: websocket\r\n"))
+    assert!(!written.contains("Sec-WebSocket-Extensions"))
+}
+
+@test fn theServerSaysWhyItRefuses() {
+    local written = String()
+    local version = format("{}Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n", HEAD)
+    assert!(!serve(version.asStr(), &written))
+    assert!(written.startsWith("HTTP/1.1 426 ") && written.contains("\r\nSec-WebSocket-Version: 13\r\n"))
+    written.clear()
+    local origin = format("{}{}Origin: http://evil.example\r\n\r\n", HEAD, KEY)
+    assert!(!serve(origin.asStr(), &written))
+    assert!(written.startsWith("HTTP/1.1 403 "))
+}
+
+@test fn aRequestWithoutAnUpgradeIsNotAnswered() {
+    local written = String()
+    assert!(!serve("GET / HTTP/1.1\r\nHost: h\r\n\r\n", &written))
+    assert!(written.length() == 0)
+}
+
+@test fn framesSentWithTheRequestReachTheSocket() {
+    // A masked "Hello" behind the head, split at every byte of the whole input.
+    local input = format("{}{}\r\n", HEAD, KEY)
+    input.append("\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")
+    for cut in 1..input.length() {
+        local fake = FakeStream(input.asStr())
+        fake.cut = cut
+        local server = http.ServerConnection(fake)
+        local request = server.readRequest().unwrap().unwrap()
+        local options = serverOptions()
+        local opened = acceptUpgrade(&server, &request, &options).unwrap()
+        local socket = opened.socket(settings())
+        switch socket.receive().unwrap() {
+            case Message.Text(t) { assert!(t.equals("Hello")) }
+            default { assert!(false) }
+        }
+    }
+}
+
+/// A stream that answers the request of a client as a server would, once it has seen it.
+class Peer {
+    input: String
+    at: usize
+    output: String
+    reply: String           // what follows the response head
+    extra: String           // header lines added to the response
+    wrongAccept: bool
+
+    fn init(self) {
+        self.input = String()
+        self.at = 0
+        self.output = String()
+        self.reply = String()
+        self.extra = String()
+        self.wrongAccept = false
+    }
+}
+
+impl http.ByteStream for Peer {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        if self.input.length() == 0 {
+            local start = self.output.find("Sec-WebSocket-Key: ")
+            local key = self.output.slice(start as usize + 19, 24)
+            local accept = acceptKey(&key)
+            if self.wrongAccept { accept.ptr[0] ^= 1 }
+            self.input.append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+            self.input.append(format("Sec-WebSocket-Accept: {}\r\n", &accept))
+            self.input.append(&self.extra)
+            self.input.append("\r\n")
+            self.input.append(&self.reply)
+        }
+        local n = self.input.length() - self.at
+        if n > max { n = max }
+        into.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        self.output.append(data)
+        return Result.Ok(data.len)
+    }
+}
+
+@test fn theClientOpensASocketAndKeepsWhatCameWithTheAnswer() {
+    local peer = Peer()
+    peer.reply.append("\x81\x02hi")
+    peer.extra.append("Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate\r\n")
+    local client = http.ClientConnection(peer)
+    local url = http.Url.parse("http://example.com/chat?x=1").unwrap()
+    local options = clientOptions()
+    options.protocols.push(String("chat"))
+    options.compression = Option.Some(compression())
+    local opened = connectUpgrade(&client, &url, &options).unwrap()
+    assert!(opened.protocol.equals("chat") && opened.deflate.isSome())
+    assert!(peer.output.startsWith("GET /chat?x=1 HTTP/1.1\r\nHost: example.com\r\n"))
+    assert!(peer.output.contains("\r\nSec-WebSocket-Version: 13\r\n") && peer.output.contains("permessage-deflate"))
+    local socket = opened.socket(settings())
+    switch socket.receive().unwrap() {
+        case Message.Text(t) { assert!(t.equals("hi")) }
+        default { assert!(false) }
+    }
+}
+
+@test fn theClientRefusesAWrongAccept() {
+    local peer = Peer()
+    peer.wrongAccept = true
+    local client = http.ClientConnection(peer)
+    local url = http.Url.parse("http://example.com/").unwrap()
+    local options = clientOptions()
+    assert!(connectUpgrade(&client, &url, &options).isErr())
+}
+
+@test fn aClientValueWithALineBreakSendsNothing() {
+    local peer = Peer()
+    local client = http.ClientConnection(peer)
+    local url = http.Url.parse("http://example.com/").unwrap()
+    local options = clientOptions()
+    options.origin.append("http://a\r\nX: y")
+    assert!(connectUpgrade(&client, &url, &options).isErr())
+    assert!(peer.output.length() == 0)
+}
+#endif

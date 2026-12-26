@@ -1,2 +1,11 @@
-// xl-ws: WebSocket over any byte stream. The one module users import.
+// xl-ws: WebSocket (RFC 6455, permessage-deflate) client and server over any byte stream. The one module users import.
 export { ByteStream } from "github.com/hasirciogluhq/xl-http"
+export { WsError, describe, closeCodeFor } from "error"
+export { CloseFrame, isWireCode, CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_PROTOCOL_ERROR, CLOSE_UNSUPPORTED,
+    CLOSE_INVALID_DATA, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_EXTENSION_NEEDED, CLOSE_INTERNAL_ERROR } from "close"
+export { Compression, compression, Deflate } from "extensions"
+export { Role, Kind, Settings, settings, Message, WebSocket } from "socket"
+export { Carrier, Agreement, ServerOptions, serverOptions, ClientOptions, clientOptions, Hello, hello, Welcome, Refusal,
+    acceptHello, sameOrigin, Offer, offer, Answer, answer, checkAnswer, newKey, acceptKey } from "handshake"
+export { Opened, acceptUpgrade, connectUpgrade, helloOf, switchingResponse, refusingResponse, upgradeRequest,
+    answerOf } from "http"

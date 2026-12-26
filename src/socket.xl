@@ -66,6 +66,21 @@ fn takeString(place: *String) -> String {
     return out
 }
 
+fn copyClose(close: *Option<CloseFrame>) -> Option<CloseFrame> {
+    switch *close {
+        case Option.Some(f) { return Option.Some(CloseFrame { code: f.code, reason: f.reason.clone() }) }
+        case Option.None { return Option.None }
+    }
+}
+
+/// The code of a close, 0 when it has none.
+fn codeOf(close: *Option<CloseFrame>) -> u16 {
+    switch *close {
+        case Option.Some(f) { return f.code }
+        case Option.None { return 0 }
+    }
+}
+
 /// It borrows the stream, which must outlive it. It is used by one fiber or thread at a time.
 export class WebSocket {
     limits: Settings
@@ -139,12 +154,7 @@ export class WebSocket {
     fn framesReceived(self) -> u64 { return self.frames }
 
     /// The close of the peer, once it came.
-    fn peerClose(self) -> Option<CloseFrame> {
-        switch self.peerClosed {
-            case Option.Some(f) { return Option.Some(CloseFrame { code: f.code, reason: f.reason.clone() }) }
-            case Option.None { return Option.None }
-        }
-    }
+    fn peerClose(self) -> Option<CloseFrame> { return copyClose(&self.peerClosed) }
 
     // ---- receiving ----
 
@@ -357,17 +367,12 @@ export class WebSocket {
 
     fn closedByPeer(self, payload: *String) -> Result<Message, WsError> {
         local close = readClose(payload)?
+        self.peerClosed = copyClose(&close)
+        // The answer echoes the code, without the reason.
         local answer = String()
-        local said = &close
-        switch *said {
-            case Option.Some(f) {
-                local none = String()
-                writeClose(&answer, f.code, &none)?
-                local kept = CloseFrame { code: f.code, reason: f.reason.clone() }
-                self.peerClosed = Option.Some(kept)
-            }
-            case Option.None { }
-        }
+        local code = codeOf(&close)
+        local none = String()
+        writeClose(&answer, code, &none)?
         if self.state == State.Open {
             // The peer may be gone already; its close is still reported.
             local ignored = self.writer.frame(OP_CLOSE, true, false, answer.asStr())
@@ -534,8 +539,10 @@ fn shown(socket: *WebSocket) -> String {
             local said = &f
             switch *said {
                 case Option.Some(c) {
-                    fmtAppend(&out, "{}:", c.code as u32)
-                    out.append(&c.reason)
+                    local code = c.code as u32
+                    local reason = c.reason.clone()
+                    fmtAppend(&out, "{}:", code)
+                    out.append(&reason)
                 }
                 case Option.None { }
             }

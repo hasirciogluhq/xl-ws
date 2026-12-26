@@ -1,0 +1,507 @@
+// The rules of the opening handshake (RFC 6455 section 4, RFC 8441 section 5, RFC 9220) on the values of its fields.
+// Pure: it sends and receives nothing, so it serves any HTTP version.
+from "std/str/string" import String
+from "std/str/compare" import equalIgnoreCase
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/crypto/hash/sha1" import sha1
+from "std/encoding/base64" import base64Encode, base64Decode
+from "std/random/entropy" import randomBytes
+from "std/testing/assert" import assert
+from "error" import WsError, handshakeError, misuse
+from "text" import isToken, isFieldValue, hasMember, members
+from "extensions" import Compression, Deflate, acceptExtensions, offerExtensions, checkExtensions
+
+define GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// How the request asks for a WebSocket.
+export enum Carrier: u8 {
+    /// An HTTP/1.1 `Upgrade`, answered with 101.
+    Upgrade
+    /// An Extended CONNECT of HTTP/2 or HTTP/3, answered with a 2xx. It has no key.
+    Connect
+}
+
+/// What the two sides agreed on.
+export struct Agreement {
+    /// The chosen subprotocol, "" for none.
+    protocol: String
+    /// permessage-deflate, None when it is not used.
+    deflate: Option<Deflate>
+}
+
+/// What a server offers.
+export struct ServerOptions {
+    /// The subprotocols it speaks, the preferred one first.
+    protocols: Vec<String>
+    /// None declines permessage-deflate, which is the default.
+    compression: Option<Compression>
+}
+
+export fn serverOptions() -> ServerOptions {
+    return ServerOptions { protocols: Vec<String>(), compression: Option.None }
+}
+
+/// What a client asks for.
+export struct ClientOptions {
+    /// The subprotocols it speaks.
+    protocols: Vec<String>
+    /// The `Origin` to send, "" for none; a program that is no browser needs none.
+    origin: String
+    /// None does not offer permessage-deflate, which is the default.
+    compression: Option<Compression>
+}
+
+export fn clientOptions() -> ClientOptions {
+    return ClientOptions { protocols: Vec<String>(), origin: String(), compression: Option.None }
+}
+
+/// The fields of a request that the handshake reads. A field that may not repeat has all its lines, so that a repeated one
+/// is refused; a list has them joined with commas.
+export struct Hello {
+    carrier: Carrier
+    method: String
+    /// The `Upgrade` field, or `:protocol` of an Extended CONNECT.
+    upgrade: String
+    connection: String
+    /// The `Host` field or `:authority`.
+    host: String
+    keys: Vec<String>
+    versions: Vec<String>
+    origins: Vec<String>
+    protocols: String
+    extensions: String
+}
+
+/// A Hello with no field set.
+export fn hello(carrier: Carrier) -> Hello {
+    return Hello {
+        carrier: carrier,
+        method: String(),
+        upgrade: String(),
+        connection: String(),
+        host: String(),
+        keys: Vec<String>(),
+        versions: Vec<String>(),
+        origins: Vec<String>(),
+        protocols: String(),
+        extensions: String(),
+    }
+}
+
+/// What a server answers to a request it takes.
+export struct Welcome {
+    /// `Sec-WebSocket-Accept`, "" for an Extended CONNECT.
+    accept: String
+    /// `Sec-WebSocket-Extensions`, "" for none.
+    extensions: String
+    agreed: Agreement
+}
+
+/// Why a request is not taken, and the status that says so.
+export struct Refusal {
+    status: u16
+    reason: String
+}
+
+fn refusal(status: u16, reason: str) -> Refusal { return Refusal { status: status, reason: String(reason) } }
+
+/// A new `Sec-WebSocket-Key`: 16 random bytes in base64.
+export fn newKey() -> String {
+    local bytes: [u8; 16] = [0; 16]
+    randomBytes(&bytes[0], 16)
+    local text: [u8; 24] = [0; 24]
+    local n = base64Encode(&bytes[0], 16, &text[0])
+    return String(text[0..n])
+}
+
+/// The `Sec-WebSocket-Accept` that answers `key` (section 4.2.2). SHA-1 is what the protocol fixes; it proves only that
+/// the server read the key.
+export fn acceptKey(key: *String) -> String {
+    local joined = key.clone()
+    joined.append(GUID)
+    local digest: [u8; 20] = [0; 20]
+    sha1(joined.ptr, joined.length(), &digest[0])
+    local text: [u8; 28] = [0; 28]
+    local n = base64Encode(&digest[0], 20, &text[0])
+    return String(text[0..n])
+}
+
+/// Whether `key` is 16 bytes in base64.
+fn isKey(key: *String) -> bool {
+    if key.length() != 24 { return false }
+    local bytes: [u8; 18] = [0; 18]
+    return base64Decode(key.ptr, 24, &bytes[0]) == 16
+}
+
+/// `host` without the port that is the default of `scheme`.
+fn withoutPort(host: str, port: str) -> str {
+    if host.len > port.len && host[host.len - port.len..host.len] == port { return host[0..host.len - port.len] }
+    return host
+}
+
+/// The default rule for `Origin`, which browsers set and scripts cannot forge: absent, or of the same host and port as the
+/// request. It stops a page of another site from using the cookies of a visitor. A server behind a name it does not
+/// control should list the origins it trusts instead.
+export fn sameOrigin(request: *Hello) -> bool {
+    if request.origins.isEmpty() { return true }
+    if request.origins.length() != 1 || request.host.length() == 0 { return false }
+    local origin = request.origins.get(0).asStr()
+    local authority = ""
+    local port = ""
+    if origin.len > 7 && equalIgnoreCase(origin[0..7], "http://") {
+        authority = origin[7..origin.len]
+        port = ":80"
+    } else if origin.len > 8 && equalIgnoreCase(origin[0..8], "https://") {
+        authority = origin[8..origin.len]
+        port = ":443"
+    } else {
+        return false
+    }
+    return equalIgnoreCase(withoutPort(authority, port), withoutPort(request.host.asStr(), port))
+}
+
+/// The first of the server's subprotocols that the client listed, compared exactly (section 11.3.4).
+fn chooseProtocol(mine: *Vec<String>, listed: *String) -> String {
+    for name in mine {
+        local walk = members(listed)
+        while true {
+            local member = walk.next()
+            if member.len == 0 { break }
+            if member == name.asStr() { return name.clone() }
+        }
+    }
+    return String()
+}
+
+/// The server side: whether the request is a WebSocket handshake that may be taken, and what to answer. `allowOrigin`
+/// decides about the `Origin` of the request; `sameOrigin` is the usual rule.
+export fn acceptHello<F: fn(*Hello) -> bool>(request: *Hello, options: *ServerOptions, allowOrigin: F) -> Result<Welcome, Refusal> {
+    local upgrade = request.carrier == Carrier.Upgrade
+    if !request.method.equals(upgrade ? "GET" : "CONNECT") { return Result.Err(refusal(405, "wrong method")) }
+    if upgrade {
+        if !hasMember(&request.connection, "upgrade") { return Result.Err(refusal(400, "no Connection: upgrade")) }
+        if !hasMember(&request.upgrade, "websocket") { return Result.Err(refusal(400, "no Upgrade: websocket")) }
+        if request.host.length() == 0 { return Result.Err(refusal(400, "no Host")) }
+    } else if !request.upgrade.equals("websocket") {
+        return Result.Err(refusal(400, "the :protocol is not websocket"))
+    }
+    if request.versions.length() != 1 || !request.versions.get(0).equals("13") {
+        return Result.Err(refusal(426, "only version 13 is spoken"))
+    }
+    local accept = String()
+    if upgrade {
+        if request.keys.length() != 1 || !isKey(request.keys.get(0)) {
+            return Result.Err(refusal(400, "no valid Sec-WebSocket-Key"))
+        }
+        accept = acceptKey(request.keys.get(0))
+    }
+    if request.origins.length() > 1 { return Result.Err(refusal(400, "more than one Origin")) }
+    if !allowOrigin(request) { return Result.Err(refusal(403, "the Origin is not allowed")) }
+    local extensions = acceptExtensions(&request.extensions, options.compression)
+    if extensions.isErr() { return Result.Err(refusal(400, "malformed Sec-WebSocket-Extensions")) }
+    local taken = extensions.unwrap()
+    return Result.Ok(Welcome {
+        accept: accept,
+        extensions: taken.field.clone(),
+        agreed: Agreement { protocol: chooseProtocol(&options.protocols, &request.protocols), deflate: taken.deflate },
+    })
+}
+
+/// What a client sends in `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions` and `Origin`; "" is not sent.
+export struct Offer {
+    protocols: String
+    extensions: String
+    origin: String
+}
+
+/// The client side: the fields of a request, checked so that no value of the caller can end a line or join a list.
+export fn offer(options: *ClientOptions) -> Result<Offer, WsError> {
+    local protocols = String()
+    for name, i in options.protocols {
+        if !isToken(name) { return Result.Err(misuse("a subprotocol that is no token")) }
+        for j in 0..i as usize {
+            if options.protocols.get(j).equals(name) { return Result.Err(misuse("a subprotocol offered twice")) }
+        }
+        if i > 0 { protocols.append(", ") }
+        protocols.append(name)
+    }
+    if !isFieldValue(&options.origin) { return Result.Err(misuse("an Origin with a control byte")) }
+    local extensions = String()
+    switch options.compression {
+        case Option.Some(want) { extensions = offerExtensions(&want) }
+        case Option.None { }
+    }
+    return Result.Ok(Offer { protocols: protocols, extensions: extensions, origin: options.origin.clone() })
+}
+
+/// The fields of the server's answer that the handshake reads; see `Hello` for how they are collected.
+export struct Answer {
+    carrier: Carrier
+    status: u16
+    upgrade: String
+    connection: String
+    accepts: Vec<String>
+    protocols: Vec<String>
+    extensions: String
+}
+
+export fn answer(carrier: Carrier, status: u16) -> Answer {
+    return Answer {
+        carrier: carrier,
+        status: status,
+        upgrade: String(),
+        connection: String(),
+        accepts: Vec<String>(),
+        protocols: Vec<String>(),
+        extensions: String(),
+    }
+}
+
+/// The client side: whether the answer to a request with `key` (unused for an Extended CONNECT) opens the WebSocket that
+/// `options` asked for (section 4.1).
+export fn checkAnswer(got: *Answer, key: *String, options: *ClientOptions) -> Result<Agreement, WsError> {
+    if got.carrier == Carrier.Upgrade {
+        if got.status != 101 { return Result.Err(handshakeError("the server did not switch protocols")) }
+        if !hasMember(&got.upgrade, "websocket") { return Result.Err(handshakeError("no Upgrade: websocket")) }
+        if !hasMember(&got.connection, "upgrade") { return Result.Err(handshakeError("no Connection: upgrade")) }
+        local expected = acceptKey(key)
+        if got.accepts.length() != 1 || !got.accepts.get(0).equals(&expected) {
+            return Result.Err(handshakeError("wrong Sec-WebSocket-Accept"))
+        }
+    } else if got.status < 200 || got.status > 299 {
+        return Result.Err(handshakeError("the server refused the CONNECT"))
+    }
+    local protocol = String()
+    if !got.protocols.isEmpty() {
+        if got.protocols.length() != 1 { return Result.Err(handshakeError("more than one subprotocol chosen")) }
+        local chosen = got.protocols.get(0)
+        local offered = false
+        for name in options.protocols { offered = offered || name.equals(chosen) }
+        if !offered { return Result.Err(handshakeError("a subprotocol that was not offered")) }
+        protocol = chosen.clone()
+    }
+    local deflate = checkExtensions(&got.extensions, options.compression)?
+    return Result.Ok(Agreement { protocol: protocol, deflate: deflate })
+}
+
+#if test
+from "extensions" import compression
+
+/// The request of section 1.2 of RFC 6455.
+fn sample() -> Hello {
+    local request = hello(Carrier.Upgrade)
+    request.method.append("GET")
+    request.upgrade.append("websocket")
+    request.connection.append("Upgrade")
+    request.host.append("server.example.com")
+    request.keys.push(String("dGhlIHNhbXBsZSBub25jZQ=="))
+    request.versions.push(String("13"))
+    request.origins.push(String("http://server.example.com"))
+    request.protocols.append("chat, superchat")
+    return request
+}
+
+/// The status the request is refused with, 0 when it is taken.
+fn status(request: *Hello) -> u16 {
+    local options = serverOptions()
+    switch acceptHello(request, &options, sameOrigin) {
+        case Result.Ok(_) { return 0 }
+        case Result.Err(e) { return e.status }
+    }
+}
+
+fn good() -> Answer {
+    local got = answer(Carrier.Upgrade, 101)
+    got.upgrade.append("WebSocket")
+    got.connection.append("upgrade")
+    got.accepts.push(String("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    return got
+}
+
+fn refused(got: *Answer, options: *ClientOptions) -> bool {
+    local key = String("dGhlIHNhbXBsZSBub25jZQ==")
+    return checkAnswer(got, &key, options).isErr()
+}
+
+@test fn theSampleOfTheRfcIsAnswered() {
+    local request = sample()
+    local options = serverOptions()
+    options.protocols.push(String("superchat"))
+    options.protocols.push(String("chat"))
+    local welcome = acceptHello(&request, &options, sameOrigin).unwrap()
+    assert!(welcome.accept.equals("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    assert!(welcome.agreed.protocol.equals("superchat") && welcome.extensions.equals(""))
+    assert!(welcome.agreed.deflate.isNone())
+}
+
+@test fn aRequestThatIsNoHandshakeIsRefused() {
+    local r = sample()
+    assert!(status(&r) == 0)
+    r.method.clear()
+    r.method.append("POST")
+    assert!(status(&r) == 405)
+    r = sample()
+    r.connection.clear()
+    r.connection.append("keep-alive")
+    assert!(status(&r) == 400)
+    r = sample()
+    r.upgrade.clear()
+    r.upgrade.append("h2c")
+    assert!(status(&r) == 400)
+    r = sample()
+    r.host.clear()
+    assert!(status(&r) == 400)
+}
+
+@test fn onlyVersionThirteenOnceIsTaken() {
+    local r = sample()
+    r.versions.clear()
+    assert!(status(&r) == 426)
+    r.versions.push(String("8"))
+    assert!(status(&r) == 426)
+    r = sample()
+    r.versions.push(String("13"))
+    assert!(status(&r) == 426)
+}
+
+@test fn aKeyMustBeSixteenBytesOnce() {
+    local bad: [str; 6] = [
+        "", "dGhlIHNhbXBsZSBub25j", "dGhlIHNhbXBsZSBub25jZQ", "dGhlIHNhbXBsZSBub25jZSEh", "!!!!IHNhbXBsZSBub25jZQ==",
+        "dGhlIHNhbXBsZSBub25jZR==",
+    ]
+    for key in bad {
+        local r = sample()
+        r.keys.clear()
+        r.keys.push(String(*key))
+        assert!(status(&r) == 400)
+    }
+    local twice = sample()
+    twice.keys.push(String("dGhlIHNhbXBsZSBub25jZQ=="))
+    assert!(status(&twice) == 400)
+}
+
+@test fn aPageOfAnotherSiteIsRefused() {
+    local foreign: [str; 7] = [
+        "http://evil.example", "https://server.example.com.evil.example", "http://server.example.com:8080", "null",
+        "file://server.example.com", "server.example.com", "http://evil.example/?server.example.com",
+    ]
+    for origin in foreign {
+        local r = sample()
+        r.origins.clear()
+        r.origins.push(String(*origin))
+        assert!(status(&r) == 403)
+    }
+    local own: [str; 3] = ["https://SERVER.example.com", "http://server.example.com:80", "https://server.example.com:443"]
+    for origin in own {
+        local r = sample()
+        r.origins.clear()
+        r.origins.push(String(*origin))
+        assert!(status(&r) == 0)
+    }
+    local none = sample()
+    none.origins.clear()
+    assert!(status(&none) == 0)
+    local two = sample()
+    two.origins.push(String("http://server.example.com"))
+    assert!(status(&two) == 400)
+}
+
+@test fn theCallerMayDecideAboutTheOrigin() {
+    local r = sample()
+    local options = serverOptions()
+    local trusted = String("http://app.example")
+    assert!(acceptHello(&r, &options, |h: *Hello| false).isErr())
+    r.origins.clear()
+    r.origins.push(trusted.clone())
+    assert!(acceptHello(&r, &options, |h: *Hello| h.origins.length() == 1 && h.origins.get(0).equals(&trusted)).isOk())
+}
+
+@test fn anExtendedConnectNeedsNoKey() {
+    local r = hello(Carrier.Connect)
+    r.method.append("CONNECT")
+    r.upgrade.append("websocket")
+    r.versions.push(String("13"))
+    r.protocols.append("chat")
+    local options = serverOptions()
+    options.protocols.push(String("chat"))
+    local welcome = acceptHello(&r, &options, sameOrigin).unwrap()
+    assert!(welcome.accept.equals("") && welcome.agreed.protocol.equals("chat"))
+    r.upgrade.clear()
+    r.upgrade.append("WebSocket")
+    assert!(status(&r) == 400)
+}
+
+@test fn keysAreNewEachTime() {
+    local one = newKey()
+    local two = newKey()
+    assert!(isKey(&one) && isKey(&two) && !one.equals(&two))
+}
+
+@test fn theClientTakesOnlyTheRightAnswer() {
+    local options = clientOptions()
+    local got = good()
+    assert!(!refused(&got, &options))
+    got.status = 200
+    assert!(refused(&got, &options))
+    got = good()
+    got.upgrade.clear()
+    assert!(refused(&got, &options))
+    got = good()
+    got.connection.clear()
+    assert!(refused(&got, &options))
+    got = good()
+    got.accepts.clear()
+    got.accepts.push(String("s3pPLMBiTxaQ9kYGzzhZRbK+xOk="))
+    assert!(refused(&got, &options))
+    got = good()
+    got.accepts.push(String("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    assert!(refused(&got, &options))
+    got = good()
+    got.extensions.append("permessage-deflate")
+    assert!(refused(&got, &options))
+    options.compression = Option.Some(compression())
+    assert!(!refused(&got, &options))
+}
+
+@test fn theSubprotocolMustBeOneThatWasOffered() {
+    local options = clientOptions()
+    local got = good()
+    got.protocols.push(String("chat"))
+    assert!(refused(&got, &options))
+    options.protocols.push(String("chat"))
+    assert!(!refused(&got, &options))
+    got.protocols.push(String("chat"))
+    assert!(refused(&got, &options))
+}
+
+@test fn noValueOfTheCallerCanAddAField() {
+    local options = clientOptions()
+    options.protocols.push(String("chat\r\nX-Injected: 1"))
+    assert!(offer(&options).isErr())
+    options = clientOptions()
+    options.protocols.push(String("a, b"))
+    assert!(offer(&options).isErr())
+    options = clientOptions()
+    options.origin.append("http://a\r\nCookie: x")
+    assert!(offer(&options).isErr())
+    options = clientOptions()
+    options.protocols.push(String("chat"))
+    options.protocols.push(String("chat"))
+    assert!(offer(&options).isErr())
+    options = clientOptions()
+    options.protocols.push(String("chat"))
+    options.protocols.push(String("superchat"))
+    assert!(offer(&options).unwrap().protocols.equals("chat, superchat"))
+}
+
+@test fn anExtendedConnectAnswerIsAnyTwoHundred() {
+    local options = clientOptions()
+    local key = String()
+    local got = answer(Carrier.Connect, 200)
+    assert!(checkAnswer(&got, &key, &options).isOk())
+    got.status = 101
+    assert!(checkAnswer(&got, &key, &options).isErr())
+}
+#endif

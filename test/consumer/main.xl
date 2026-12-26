@@ -1,0 +1,112 @@
+// A program as a user of the package writes it: the public names only, imported by the package's path. test/run.sh builds
+// and runs it without the test flag, which is how a dependency is compiled. It exits with 0 when an echo went both ways.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "std" import println
+from "github.com/hasirciogluhq/xl-http" import ServerConnection, ClientConnection, Url
+from "github.com/hasirciogluhq/xl-ws" import ByteStream, WebSocket, Role, Kind, Settings, settings, Message, WsError,
+    describe, serverOptions, clientOptions, compression, acceptUpgrade, connectUpgrade, acceptKey, CLOSE_NORMAL
+
+/// One end of a connection in memory: what is written to it, and what it will read.
+class Pipe {
+    input: String
+    at: usize
+    output: String
+
+    fn init(self) {
+        self.input = String()
+        self.at = 0
+        self.output = String()
+    }
+}
+
+impl ByteStream for Pipe {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local n = self.input.length() - self.at
+        if n > max { n = max }
+        into.append(self.input.asStr()[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        self.output.append(data)
+        return Result.Ok(data.len)
+    }
+}
+
+fn expect(ok: bool, what: str) {
+    if ok { return }
+    println("consumer: {}", what)
+    panic("the consumer program failed")
+}
+
+fn expectText(socket: *WebSocket, text: str) {
+    switch socket.receive() {
+        case Result.Ok(message) {
+            switch message {
+                case Message.Text(got) { expect(got.equals(text), "another text came") }
+                default { panic("no text message") }
+            }
+        }
+        case Result.Err(e) {
+            println("{}", &describe(&e))
+            panic("receive failed")
+        }
+    }
+}
+
+fn echo() {
+    // The server takes a handshake that a browser would send.
+    local server = Pipe()
+    server.input.append("GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    server.input.append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n")
+    server.input.append("Origin: https://example.com\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
+    local http = ServerConnection(server)
+    local request = http.readRequest().unwrap().unwrap()
+    local options = serverOptions()
+    options.compression = Option.Some(compression())
+    local opened = acceptUpgrade(&http, &request, &options).unwrap()
+    local answered = server.output.clone()
+    expect(answered.contains(acceptKey(&String("dGhlIHNhbXBsZSBub25jZQ==")).asStr()), "no accept")
+    server.output.clear()
+
+    local socket = opened.socket(settings())
+    local text = String()
+    for i in 0..100 { text.append("echo ") }
+    expect(socket.sendText(&text).isOk(), "send failed")
+
+    // A client reads what the server sent and answers; its frames go back to the server.
+    local client = Pipe()
+    client.input.append(&server.output)
+    local peer = WebSocket(client, Role.Client, settings(), opened.deflate)
+    expectText(&peer, text.asStr())
+    expect(peer.sendPart(Kind.Text, &String("ba"), false).isOk(), "send failed")
+    expect(peer.sendPart(Kind.Text, &String("ck"), true).isOk(), "send failed")
+    expect(peer.close(CLOSE_NORMAL, &String("done")).isOk(), "close failed")
+
+    server.input.append(&client.output)
+    expectText(&socket, "back")
+    switch socket.receive().unwrap() {
+        case Message.Close(_) { expect(socket.isClosed(), "not closed") }
+        default { panic("no close") }
+    }
+}
+
+/// The client side of the handshake, against a server that refuses.
+fn refused() {
+    local pipe = Pipe()
+    pipe.input.append("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+    local client = ClientConnection(pipe)
+    local url = Url.parse("http://example.com/").unwrap()
+    local options = clientOptions()
+    expect(connectUpgrade(&client, &url, &options).isErr(), "a 403 opened a socket")
+}
+
+@entry fn main() -> i32 {
+    echo()
+    refused()
+    println("consumer: ok")
+    return 0
+}

@@ -1,0 +1,24 @@
+name: ci
+
+# test/run.sh on Linux and Windows, with the newest xl, xlc and stdlib releases and the packages of xlang.toml
+# (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/). Commits go straight to main, so main is tested on every push.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      runners: '["ubuntu-24.04", "windows-2025"]'
+      run: test/run.sh
