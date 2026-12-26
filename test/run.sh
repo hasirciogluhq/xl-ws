@@ -40,9 +40,12 @@ done
 for opt in -O0 -O2; do
   check "consumer $opt" xl run "$opt" -M "$self" test/consumer/main.xl
 done
-for src in bench/*.xl test/autobahn/*.xl; do
-  [ -e "$src" ] || continue
-  check "build $src" xl build -O3 -M "$self" "$src" -o "$work/program.exe"
+check "build bench" xl build -O3 bench/bench.xl -o "$work/program.exe"
+# The adapters are a project of their own, since they need xl-fiber.
+check "packages of test/autobahn" sh -c 'cd test/autobahn && xl pkg install'
+for program in server client; do
+  check "build autobahn $program" sh -c "cd test/autobahn &&
+    xl build -O3 -M github.com/hasirciogluhq/xl-ws=../../src $program.xl -o '$work/program.exe'"
 done
 
 printf '%s' "$summary"

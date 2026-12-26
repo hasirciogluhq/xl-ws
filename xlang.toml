@@ -4,4 +4,4 @@ description = "WebSocket (RFC 6455, permessage-deflate) client and server over a
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-http" = { rev = "3a5a7b71de5ac33c721946641cc85ae894fd95cc" }
+"github.com/hasirciogluhq/xl-http" = { rev = "751131542c6890abd48fc8ba050b6aed21e0d71a" }
