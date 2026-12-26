@@ -52,7 +52,8 @@ It is not part of CI.
 | Side | Cases | Result |
 |---|---|---|
 | Server | 1 to 11 (301 cases) | 298 OK, 3 informational (7.1.6, 7.13.1, 7.13.2) |
+| Server | 12 and 13, compression (216 cases) | 216 OK |
 | Client | 1 to 11 (301 cases) | 298 OK, 3 informational (7.1.6, 7.13.1, 7.13.2) |
-| Server | 14 sampled cases of 12 and 13 (compression) | 14 OK |
+| Client | 12 and 13, compression (216 cases) | 216 OK |
 
-The rest of 12 and 13 was not run, and the client side ran no compression case.
+The server runs used xl-http 0.4.0, the client runs 0.4.1, which changes HTTP/3 only.
